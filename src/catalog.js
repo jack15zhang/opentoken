@@ -37,7 +37,7 @@ export async function fetchCatalog(opts = {}) {
   if (!opts.force && cache && now - cache.at < TTL_MS) return cache.items
 
   const res = await fetch(ENDPOINT, {
-    headers: { accept: 'application/json', 'user-agent': 'free-model-router/0.1' },
+    headers: { accept: 'application/json', 'user-agent': 'open-token/0.1' },
     signal: AbortSignal.timeout(20_000),
   })
   if (!res.ok) throw new Error(`catalog: upstream ${res.status}`)

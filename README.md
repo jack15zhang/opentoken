@@ -1,4 +1,4 @@
-# free-model-router
+# open-token
 
 **多 harness 的免费模型路由层** — 把 `dsh-our-free-model` 里值得学的那套架构，用我们自己的、可审计的方式重建。
 

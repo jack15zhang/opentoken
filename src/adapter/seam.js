@@ -12,7 +12,7 @@
  * @module src/adapter/seam.js
  */
 
-const DEFAULT_UA = 'free-model-router/0.1'
+const DEFAULT_UA = 'open-token/0.1'
 
 /**
  * @typedef {object} SeamOptions
