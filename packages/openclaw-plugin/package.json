@@ -1,0 +1,28 @@
+{
+  "name": "openclaw-plugin-open-token",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenClaw provider plugin (thin adapter) for the open-token free-model router",
+  "license": "MIT",
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./openclaw.plugin.json": "./openclaw.plugin.json"
+  },
+  "files": [
+    "src",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "openclaw": ">=2026.9.9"
+  },
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "provider",
+    "openrouter",
+    "free-models"
+  ]
+}

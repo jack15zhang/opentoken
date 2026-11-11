@@ -1,0 +1,13 @@
+{
+  "id": "open-token",
+  "name": "Open Token",
+  "description": "Thin provider adapter for the open-token free-model router (OpenAI-compatible).",
+  "version": "0.1.0",
+  "providers": ["open-token"],
+  "autoEnableWhenConfiguredProviders": ["open-token"],
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}
