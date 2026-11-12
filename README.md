@@ -47,9 +47,10 @@ src/
   catalog.js        模型目录 + 免费模型筛选 + 可用性探测
   gateway.js        OpenAI 兼容端点（HTTP，零依赖）
 docs/
-  architecture.md   架构与五个可复用模式
-  scope.md          范围与安全边界
+  architecture.md    架构与五个可复用模式
+  scope.md           范围与安全边界
   upstream-review.md 上游代码审查结论（2026-11-10）
+  harness-adapters.md 多 harness 接入指南（OpenClaw / dsh / Cline / Continue / Aider）
 ```
 
 ## 许可证
