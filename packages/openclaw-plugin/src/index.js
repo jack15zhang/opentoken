@@ -7,6 +7,11 @@
  *   ❌ 不做模型排序策略、不做回退决策、不碰凭据存储
  *      —— 这些全部留在 open-token 网关（src/catalog.js / src/gateway.js）
  *
+ * 为什么是 .js 而不是 .ts：
+ *   本地路径安装要求「已编译的运行时输出」（./src/index.js 或 ./dist/index.js），
+ *   TypeScript 源入口只在源码检出场景可用。本项目零依赖、不带编译器，
+ *   所以入口直接写成 JS，与仓库其余 src/*.js 保持一致。
+ *
  * 依据官方文档：
  *   docs/plugins/sdk-entrypoints/define-plugin-entry.md
  *   docs/plugins/sdk-provider-plugins.md
@@ -22,35 +27,26 @@ const OPENROUTER_CATALOG = 'https://openrouter.ai/api/v1/models'
 const CACHE_MS = 5 * 60 * 1000
 const DEFAULT_MAX_TOKENS = 32768
 
-type ModelEntry = {
-  id: string
-  name: string
-  contextWindow: number | null
-}
-
-let cache: { at: number; models: ModelEntry[] } | null = null
+/** @type {{ at: number, models: Array<{id: string, name: string, contextWindow: number|null}> } | null} */
+let cache = null
 
 const baseUrl = () => (process.env.OPEN_TOKEN_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '')
 
-const asModel = (id: string, name: string, contextWindow: number | null): ModelEntry => ({
-  id,
-  name,
-  contextWindow,
-})
+const asModel = (id, name, contextWindow) => ({ id, name, contextWindow })
 
 /**
  * 取免费模型清单：优先问本地 open-token 网关（免鉴权），失败则退化到
  * OpenRouter 公共目录并按「prompt 与 completion 单价均为 0」筛选。
  * 两份来源都失败时返回空数组 —— provider 仍然注册，只是没有模型可列。
  */
-async function loadFreeModels(): Promise<ModelEntry[]> {
+async function loadFreeModels() {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.models
 
   // 1) 本地路由
   try {
     const res = await fetch(`${baseUrl()}/models`, { signal: AbortSignal.timeout(8_000) })
     if (res.ok) {
-      const body = (await res.json()) as { data?: Array<Record<string, unknown>> }
+      const body = await res.json()
       const models = (body.data ?? [])
         .map((m) => asModel(String(m.id), String(m.name ?? m.id), Number(m.context_length) || null))
         .filter((m) => m.id !== '')
@@ -70,7 +66,7 @@ async function loadFreeModels(): Promise<ModelEntry[]> {
       signal: AbortSignal.timeout(20_000),
     })
     if (res.ok) {
-      const body = (await res.json()) as { data?: Array<Record<string, any>> }
+      const body = await res.json()
       const models = (body.data ?? [])
         .filter((m) => !String(m.id ?? '').includes(':batch'))
         .filter((m) => Number(m?.pricing?.prompt ?? 1) === 0 && Number(m?.pricing?.completion ?? 1) === 0)

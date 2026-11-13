@@ -5,9 +5,14 @@
   "type": "module",
   "description": "OpenClaw provider plugin (thin adapter) for the open-token free-model router",
   "license": "MIT",
-  "main": "./src/index.ts",
+  "main": "./src/index.js",
+  "openclaw": {
+    "extensions": [
+      "./src/index.js"
+    ]
+  },
   "exports": {
-    ".": "./src/index.ts",
+    ".": "./src/index.js",
     "./openclaw.plugin.json": "./openclaw.plugin.json"
   },
   "files": [

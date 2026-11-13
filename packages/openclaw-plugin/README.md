@@ -36,14 +36,19 @@ OpenClaw **Provider 插件**（薄适配器），把 `open-token` 的免费模�
 # 1) manifest 是合法 JSON
 node -e "JSON.parse(require('fs').readFileSync('openclaw.plugin.json','utf8'));console.log('manifest ok')"
 
-# 2) TypeScript 语法（Node 24 可剥离类型后做语法检查）
-node --experimental-strip-types --check src/index.ts && echo "ts syntax ok"
+# 2) 入口语法（纯 JS，无需编译器）
+node --check src/index.js && echo "js syntax ok"
 ```
+
+> 入口是 `src/index.js` 而不是 `.ts`：本地路径安装强制要求已编译的运行时输出
+> （`./src/index.js` 或 `./dist/index.js`），TypeScript 源入口只在源码检出场景可用。
+> 本项目零依赖、不带编译器，所以直接写 JS。`package.json` 必须声明
+> `openclaw.extensions`，否则安装会被拒。
 
 ## 安装（需要你明确同意，会写入 OpenClaw 配置）
 
 ```bash
-openclaw plugins install ./packages/openclaw-plugin
+openclaw plugins install ./packages/openclaw-plugin --force   # 本地路径必须 --force
 openclaw plugins list | grep open-token
 ```
 
