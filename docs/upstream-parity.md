@@ -1,30 +1,30 @@
 # OpenClaw 移植目标与功能对照
 
-目标：将 Ebony-Vinyl/dsh-our-free-model 从 dsh 移植到 OpenClaw。以用户可见行为和测试验收为准，不以复制宿主代码为准。open-token 已从最小接入推进到多免费车道、组合路由和三种线协议的本地实现；仍不是完整移植版，也尚未部署到运行中的 OpenClaw。
+目标：将 Ebony-Vinyl/dsh-our-free-model 从 dsh 移植到 OpenClaw。以用户可见行为和测试验收为准，不以复制宿主代码为准。open-token 已从最小接入推进到多免费车道、组合路由和三种线协议，并部署到本机网关与 OpenClaw 插件；仍不是完整移植版。
 
 基线：[上游 f1445642](https://github.com/Ebony-Vinyl/dsh-our-free-model/tree/f1445642d010f7b262e1b6347259a759df068de1) · [功能说明](https://github.com/Ebony-Vinyl/dsh-our-free-model/blob/f1445642d010f7b262e1b6347259a759df068de1/docs/features.md)。后续更新基线需明确记录版本和行为变化。
 
 | 功能面 | 上游能力 | open-token 当前状态 / 验收差距 |
 |---|---|---|
-| 发现与选型 | 免费车道和 Kilo 免费池；探测、状态显示、选模型 | 已在本地接入 OpenRouter、OpenCode 公共免密目录、Kilo `isFree` 免费池；支持车道命名空间、能力/隐私字段、状态持久化、OpenCode 车道断路。地区分组 UI、手动测速和完整选择器排序仍未对齐 |
+| 发现与选型 | 免费车道和 Kilo 免费池；探测、状态显示、选模型 | 已接入并部署 OpenRouter、OpenCode 公共免密目录、Kilo `isFree` 免费池；支持车道命名空间、能力/隐私字段、状态持久化、OpenCode 车道断路。地区分组 UI、手动测速和完整选择器排序仍未对齐 |
 | 聚合与自带凭据 | 多提供方注册、发现、测试、Base URL 覆盖 | 仍只有 OpenRouter 自带 Key 车道；77 家提供商注册表、发现/测试/Base URL、本地模型与订阅未实现 |
 | 路由与恢复 | `combo:<name>`、正文输出前失效降级、受限的自动恢复 | 已实现 fallback / round-robin、嵌套组合、正文前降级、已输出正文不重放；smart/usage/pace 与纯思考同模型受限恢复待做 |
-| 协议和网关 | Chat Completions、Responses、Anthropic Messages；本地客户端接入 | 三种网关入口已在本地实现（JSON/SSE、工具调用、thinking、本地 `count_tokens`）；OpenCode 按模型选择出站协议、鉴权围栏和客户端配方未完成 |
+| 协议和网关 | Chat Completions、Responses、Anthropic Messages；本地客户端接入 | 三种网关入口已实现并部署（JSON/SSE、工具调用、thinking、本地 `count_tokens`）；OpenCode 按模型选择出站协议、鉴权围栏和客户端配方未完成 |
 | 推理与上下文 | 推理档位、预算、工具输出压缩、可选 Headroom | 未实现；需校验不改变工具调用语义、不向未授权端点发上下文 |
 | 用量与操作界面 | 模型选择器、路由配置、用量看板、逐请求日志与设置 | OpenClaw 模型列表可用；其余缺失。使用受支持的 OpenClaw 界面和机制，不照搬 dsh 私有接口 |
 | 扩展与运维 | 扩展中心、签名校验、公告、更新与回滚 | 未实现；默认沿用 OpenClaw 的受管安装、更新和审批，不引入独立后台远程更新 |
 | 账号、订阅和 EAC | 外部账号渠道、积分、EAC、订阅及本地模型工作台 | 非默认迁移范围；官方授权且本人持有的凭据可单独评估；不迁移自动注册、账号池、刷积分、绕额度或提取其他应用登录态 |
 
-## 第一阶段：模型选择器（本地，未部署）
+## 第一阶段：模型选择器（已部署）
 
 依据：上游 [免费车道说明](https://github.com/Ebony-Vinyl/dsh-our-free-model/blob/f1445642d010f7b262e1b6347259a759df068de1/docs/features.md#免费车道)、[被动状态更新](https://github.com/Ebony-Vinyl/dsh-our-free-model/blob/f1445642d010f7b262e1b6347259a759df068de1/src/core.js#L417-L441)、[成员判断](https://github.com/Ebony-Vinyl/dsh-our-free-model/blob/f1445642d010f7b262e1b6347259a759df068de1/src/core.js#L795-L813)及 [选择器测试](https://github.com/Ebony-Vinyl/dsh-our-free-model/blob/f1445642d010f7b262e1b6347259a759df068de1/scripts/picker-test.mjs#L83-L112)。
 
 - 拉目录不触发推理；自然调用记录状态。`npm run probe -- <model-id>` 对明确零价的目录项发一次短请求，不自动重试。
 - 未测试、429、5xx 或没有答复都不是下架理由；临时故障不覆盖此前有效判定。确认不可路由才隐藏，复测成功恢复；全部被明确判为不可路由时保留清单。列表可见并不等于已实测成功。
-- 429 模型留在目录，冷却期间由本机拒绝重复请求，不打上游。遵循 `Retry-After`（最长 24 小时），缺省 60 秒。这里按模型处理，**不**复制上游 OpenCode 免费车道的全车道闭锁或 6 小时默认值。
+- 429 模型留在目录，冷却期间由本机拒绝重复请求，不打上游。OpenRouter/Kilo 按模型冷却（`Retry-After`，最长 24 小时，缺省 60 秒）；OpenCode 另按上游规则开全车道窗口（默认 6 小时，有值封顶 30 分钟）。
 - 后续已补齐多车道与持久化（见下一节）。仍有差异：地区受限项暂仅通过 `?all=1` 可见，未注册到独立选择器路由；探测要求实际正文或工具增量，不把空响应判为成功；保留目录原排序，手动测速尚未实现。
 
-## 第二阶段：免密车道、组合路由与协议桥接（本地，未部署）
+## 第二阶段：免密车道、组合路由与协议桥接（已部署到本机）
 
 ### 离线通过（22/22）
 
@@ -34,19 +34,20 @@
 - **组合路由**：`combo:<name>` 虚拟模型，支持 `fallback` 与 `round-robin`（含 stickyLimit）、嵌套组合、成员缺失丢弃、容量取交集、`combo` 不被 picker 隐藏。SSE 候选在出现正文/工具调用增量前失败会整段丢弃并换下一环；思考增量不算正文；一旦输出已提交，后续错误只按正常流结束，不跨模型重放。
 - **协议入口**：新增 `POST /v1/responses`、`POST /v1/messages`、`POST /v1/messages/count_tokens`。覆盖文本、工具调用、thinking、图像块基本转换、JSON 与 SSE 事件、错误信封和本地 token 估算。所有入口复用同一个 Chat 转发器，因此也继承车道断路、组合路由和状态记录。
 
-### 真实联通（隔离端口、临时状态，不影响运行实例）
+### 真实联通（隔离端口 + 部署后运行实例）
 
 - 目录：40 个免费候选 = OpenRouter 16 + OpenCode 11 + Kilo 13；只列目录，未逐个推理。
 - Kilo `kilo/kilo-auto/free`：Chat Completions 200；经本地 `/v1/messages` 流式返回 200（`message_start`…`message_stop`，`stop_reason=max_tokens`）；经 `/v1/responses` 返回 200（此次短输出只有 reasoning，`status=incomplete`）。
 - OpenCode `opencode/deepseek-v4.1-flash-free`：首次 429 `FreeUsageLimitError`；第二次被本地车道断路直接拒绝 `lane_cooldown`，未再打上游。此次出口没有取得免费额度，不能把该车道当作当前可调用。
 - OpenRouter 车道沿用此前已上线验证（Muse Ember 通过）；本次新增渠道不改变线上 8799 实例。
+- 部署后：`opentoken-gw` 重启为新版，8799 返回 40 个候选且带 `availability`；OpenClaw 插件 generation 4 已加载，`models list` 列出全部 40 个模型；通过 OpenClaw 调用 `open-token/kilo/kilo-auto/free` 返回 `OK`（上游路由 `reflection/beam-contributor`）；已部署 `/v1/responses` 200、`/v1/messages/count_tokens` 200。
 
 ### 仍未对齐
 
 - OpenCode 个别模型在上游 listing 中标注 responses/systemone 线协议；当前出站统一使用 Chat Completions 路径，尚未按模型把 Chat 请求转换到 Responses 出站，也未实现 systemone。
 - 组合策略 smart / usage / pace；纯思考 EOF/空停的同模型受限恢复；用户取消与流截断的更细粒度验收。
 - 地区受限模型分组、手动测速、完整排序、选型 UI 与逐项探测记录。
-- 插件已改为 no-auth provider（公共免费车道不需要 OpenClaw 保存 Key），但仍未安装到运行中的 OpenClaw。
+- 插件已改为 no-auth provider（公共免费车道不需要 OpenClaw 保存 Key），并已安装启用。
 
 ## 移植进度清单（2026-12-14）
 
@@ -54,15 +55,16 @@
 
 - [x] OpenClaw Provider 插件已安装并能发现模型；独立本机网关可响应模型目录和 Chat Completions。
 - [x] OpenClaw → open-token → OpenRouter 实际对话通过：Muse Ember 返回 `OK`。两条 GLM 免费路由测试均为 429；目录中的 16 个候选不是逐个实测通过的名单。
+- [x] 部署 `0c61c09` 后：OpenClaw → open-token → Kilo 免费池实际对话返回 `OK`；8799 目录 40 个候选；`/v1/responses` 与 `/v1/messages/count_tokens` 部署后返回 200。
 
-### 已在本地实现，尚未提交、推送或部署
+### 已实现并部署
 
 - [x] OpenRouter 零价判定、目录刷新不触发推理、手动单模型探测、429/临时故障/404/恢复与全批兜底。
 - [x] OpenCode / Kilo 免密目录与路由、车道断路（6h 默认 / 30m 封顶）、FreeTierError 车道锁、状态持久化、重启恢复。
 - [x] `combo:<name>` fallback / round-robin、正文前降级、已输出不重放、SSE 思考/错误边界与测试。
 - [x] `/v1/responses`、`/v1/messages`、`/v1/messages/count_tokens`，JSON/SSE、工具调用、thinking、基础多模态与错误信封，离线 22/22 通过。
 - [x] 隔离端口真实目录（40 候选）、Kilo Chat/Anthropic/Responses 联通；OpenCode 429 断路与本地拒绝验证。
-- [ ] 运行中的 8799 网关与已安装 OpenClaw 插件仍为旧版；新版未提交、未推送、未部署。
+- [x] 提交 `0c61c09` 已推送到 GitHub `main`；8799 网关已重启为新版；OpenClaw 插件 generation 4 已安装并加载。
 
 ### 剩余工作（按依赖顺序）
 
