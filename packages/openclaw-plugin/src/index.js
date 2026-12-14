@@ -19,66 +19,50 @@
  */
 
 import { definePluginEntry } from 'openclaw/plugin-sdk/plugin-entry'
-import { createProviderApiKeyAuthMethod } from 'openclaw/plugin-sdk/provider-auth'
 
 const PROVIDER_ID = 'open-token'
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8799/v1'
-const OPENROUTER_CATALOG = 'https://openrouter.ai/api/v1/models'
 const CACHE_MS = 5 * 60 * 1000
 const DEFAULT_MAX_TOKENS = 32768
 
-/** @type {{ at: number, models: Array<{id: string, name: string, contextWindow: number|null}> } | null} */
+/** @type {{ at: number, models: Array<object> } | null} */
 let cache = null
 
 const baseUrl = () => (process.env.OPEN_TOKEN_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, '')
 
-const asModel = (id, name, contextWindow) => ({ id, name, contextWindow })
-
-/**
- * 取免费模型清单：优先问本地 open-token 网关（免鉴权），失败则退化到
- * OpenRouter 公共目录并按「prompt 与 completion 单价均为 0」筛选。
- * 两份来源都失败时返回空数组 —— provider 仍然注册，只是没有模型可列。
- */
+/** Gateway owns picker membership; never recreate it from the raw public catalog. */
 async function loadFreeModels() {
   if (cache && Date.now() - cache.at < CACHE_MS) return cache.models
-
-  // 1) 本地路由
   try {
     const res = await fetch(`${baseUrl()}/models`, { signal: AbortSignal.timeout(8_000) })
-    if (res.ok) {
-      const body = await res.json()
-      const models = (body.data ?? [])
-        .map((m) => asModel(String(m.id), String(m.name ?? m.id), Number(m.context_length) || null))
-        .filter((m) => m.id !== '')
-      if (models.length > 0) {
-        cache = { at: Date.now(), models }
-        return models
-      }
-    }
+    if (!res.ok) return []
+    const body = await res.json()
+    const models = (Array.isArray(body.data) ? body.data : [])
+      .filter(m => typeof m?.id === 'string' && m.id.length > 0)
+      .map((m) => {
+        const hasCost = Number.isFinite(m?.pricing?.prompt) && Number.isFinite(m?.pricing?.completion)
+        return {
+          id: m.id,
+          name: String(m.name ?? m.id),
+          reasoning: m?.capabilities?.reasoning === true,
+          input: m?.capabilities?.vision === true ? ['text', 'image'] : ['text'],
+          ...(hasCost ? {
+            cost: {
+              input: m.pricing.prompt,
+              output: m.pricing.completion,
+              cacheRead: 0,
+              cacheWrite: 0,
+            },
+          } : {}),
+          contextWindow: Number(m.context_length) || 128_000,
+          maxTokens: Number(m.max_output_tokens) || DEFAULT_MAX_TOKENS,
+        }
+      })
+    cache = { at: Date.now(), models }
+    return models
   } catch {
-    /* 网关没起：走退化路径 */
+    return []
   }
-
-  // 2) OpenRouter 公共目录
-  try {
-    const res = await fetch(OPENROUTER_CATALOG, {
-      headers: { accept: 'application/json' },
-      signal: AbortSignal.timeout(20_000),
-    })
-    if (res.ok) {
-      const body = await res.json()
-      const models = (body.data ?? [])
-        .filter((m) => !String(m.id ?? '').includes(':batch'))
-        .filter((m) => Number(m?.pricing?.prompt ?? 1) === 0 && Number(m?.pricing?.completion ?? 1) === 0)
-        .map((m) => asModel(String(m.id), String(m.name ?? m.id), Number(m.context_length) || null))
-      cache = { at: Date.now(), models }
-      return models
-    }
-  } catch {
-    /* 落到空清单 */
-  }
-
-  return []
 }
 
 export default definePluginEntry({
@@ -91,46 +75,26 @@ export default definePluginEntry({
       id: PROVIDER_ID,
       label: 'Open Token',
       docsPath: '/providers/open-token',
-      envVars: ['OPEN_TOKEN_BASE_URL', 'OPENROUTER_API_KEY'],
+      envVars: ['OPEN_TOKEN_BASE_URL'],
 
-      auth: [
-        createProviderApiKeyAuthMethod({
-          providerId: PROVIDER_ID,
-          methodId: 'api-key',
-          label: 'OpenRouter API key',
-          hint: 'open-token 网关代为持有 key；此处填你的 OpenRouter key 即可',
-          optionKey: 'openTokenApiKey',
-          flagName: '--open-token-api-key',
-          envVar: 'OPENROUTER_API_KEY',
-          promptMessage: 'Enter your OpenRouter API key',
-          defaultModel: `${PROVIDER_ID}/deepseek/deepseek-v4.1-flash-1017`,
-        }),
-      ],
+      // OpenCode / Kilo 公共免费车道不需要账号或 Key。OpenRouter key 由网关进程
+      // 自己的环境变量持有；这里声明 no-auth provider，不把 key 交给插件或模型层。
+      auth: [],
 
       catalog: {
         order: 'simple',
         run: async () => {
-          const apiKey = process.env.OPENROUTER_API_KEY
-          if (!apiKey) return null
-
           const models = await loadFreeModels()
           if (models.length === 0) return null
 
           return {
             provider: {
               baseUrl: baseUrl(),
-              apiKey,
+              // Loopback gateway 对公共免费车道不要求鉴权；OpenRouter 车道的 key
+              // 由网关进程自身持有，不经过 OpenClaw 的模型凭据存储。
+              apiKey: 'open-token-public',
               api: 'openai-completions',
-              models: models.map((m) => ({
-                id: m.id,
-                name: m.name,
-                reasoning: false,
-                input: ['text'],
-                // 免费模型：价格全 0，避免 OpenClaw 侧产生成本告警
-                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: m.contextWindow ?? 128_000,
-                maxTokens: DEFAULT_MAX_TOKENS,
-              })),
+              models,
             },
           }
         },

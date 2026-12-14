@@ -3,26 +3,48 @@
  * OpenAI 兼容本地网关（零依赖）。
  *
  * GET  /healthz                 健康与配置状态
- * GET  /v1/models[?all=1]       模型目录（默认只返回免费模型）
- * POST /v1/chat/completions     转发到 OpenRouter，支持 stream 透传
+ * GET  /v1/models[?all=1]       模型目录（默认只返回当前可见免费模型）
+ * POST /v1/chat/completions     按模型所属车道转发，支持流式透传
+ *
+ * 车道：
+ *   - openrouter: 需要 OPENROUTER_API_KEY
+ *   - opencode:   OpenCode Zen 公共免密车道
+ *   - kilo:       Kilo 公共免费池
  *
  * 安全边界（见 docs/scope.md）：
- *   - 只读环境变量 OPENROUTER_API_KEY，不落盘、不回显
+ *   - OpenRouter key 只读环境变量 OPENROUTER_API_KEY，不落盘、不回显
  *   - 只监听回环地址，默认不对外暴露
  *   - 请求体上限 8 MiB；可选模型白名单
+ *   - 状态文件只保存模型可用性与车道断路窗口，不保存凭据或对话内容
  *
  * @module src/gateway.js
  */
 
+import fs from 'node:fs'
 import http from 'node:http'
-import { Readable } from 'node:stream'
+import os from 'node:os'
+import path from 'node:path'
+import { once } from 'node:events'
+import { Readable, Transform, pipeline } from 'node:stream'
 import { createSeam } from './adapter/seam.js'
-import { fetchCatalog, freeModels, cacheAgeMs } from './catalog.js'
+import { fetchCatalog, cacheAgeMs, LANE_DEFINITIONS, enabledLanes } from './catalog.js'
+import { classify, createAvailability, createStreamVerdict } from './availability.js'
+import { createLaneBreakers } from './breakers.js'
+import { buildComboCatalog, comboChain, normalizeCombos, pruneRotation } from './combos.js'
+import {
+  anthropicRequestToChat,
+  chatToAnthropic,
+  chatToResponses,
+  countTokens,
+  createAnthropicStream,
+  createChatSSEReader,
+  createResponsesStream,
+  responsesRequestToChat,
+} from './protocols.js'
 
 const HOST = process.env.HOST || '127.0.0.1'
 const PORT = Number(process.env.PORT || 8799)
 const MAX_BODY = 8 * 1024 * 1024
-const UPSTREAM = 'https://openrouter.ai/api/v1/chat/completions'
 
 const KEY = process.env.OPENROUTER_API_KEY || ''
 const ALLOW = (process.env.MODELS || '')
@@ -38,12 +60,58 @@ const seam = createSeam({
 
 const mask = (k) => (k ? `…${k.slice(-4)}` : '(未配置)')
 
-const json = (res, status, payload) => {
+function defaultStateFile() {
+  if (Object.prototype.hasOwnProperty.call(process.env, 'OPEN_TOKEN_STATE_FILE')) {
+    return process.env.OPEN_TOKEN_STATE_FILE || null
+  }
+  const base = process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state')
+  return path.join(base, 'open-token', 'state.json')
+}
+
+const stateFile = defaultStateFile()
+let stateWriteWarned = false
+
+function persistState() {
+  if (!stateFile) return
+  try {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 })
+    const tmp = `${stateFile}.${process.pid}.tmp`
+    const payload = {
+      version: 1,
+      savedAt: Date.now(),
+      availability: availability.snapshot(),
+      laneBreakers: breakers.snapshot(),
+    }
+    fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 })
+    fs.renameSync(tmp, stateFile)
+  } catch (err) {
+    if (!stateWriteWarned) {
+      stateWriteWarned = true
+      seam.log(`state persistence disabled after write error: ${err?.message || err}`)
+    }
+  }
+}
+
+const availability = createAvailability({ onChange: persistState })
+const breakers = createLaneBreakers({ onChange: persistState })
+
+if (stateFile) {
+  try {
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+    availability.restore(saved.availability)
+    breakers.restore(saved.laneBreakers)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') seam.log(`state load skipped: ${err?.message || err}`)
+  }
+}
+
+const json = (res, status, payload, headers = {}) => {
   const body = JSON.stringify(payload)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store',
+    ...headers,
   })
   res.end(body)
 }
@@ -66,15 +134,523 @@ const readBody = (req) =>
     req.on('error', reject)
   })
 
+const isLoopbackAddress = (address) =>
+  address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
+
+const isManualProbe = (req) =>
+  req.headers['x-open-token-manual-probe'] === '1' && isLoopbackAddress(req.socket.remoteAddress)
+
 /** 把目录项映射成 OpenAI 的 model 对象 */
 const toModelObject = (m) => ({
   id: m.id,
   object: 'model',
   created: 0,
-  owned_by: 'openrouter',
+  owned_by: m.lane,
+  name: m.name,
+  lane: m.lane,
+  upstream_id: m.upstreamId,
   context_length: m.context,
-  pricing: { prompt: m.price.input / 1e6, completion: m.price.output / 1e6 },
+  max_output_tokens: m.maxOutput,
+  availability: availability.get(m.id),
+  capabilities: {
+    vision: m.vision,
+    reasoning: m.reasoning,
+    tools: m.tools,
+  },
+  privacy: {
+    may_train_on_prompts: m.mayTrainOnYourPrompts === true,
+  },
+  pricing: {
+    prompt: m.price.input === null ? null : m.price.input / 1e6,
+    completion: m.price.output === null ? null : m.price.output / 1e6,
+  },
 })
+
+function combosFilePath() {
+  if (typeof process.env.OPEN_TOKEN_COMBOS_FILE === 'string' && process.env.OPEN_TOKEN_COMBOS_FILE.trim() !== '') {
+    return process.env.OPEN_TOKEN_COMBOS_FILE
+  }
+  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config')
+  return path.join(base, 'open-token', 'combos.json')
+}
+
+function loadComboDefinitions() {
+  try {
+    const inline = process.env.OPEN_TOKEN_COMBOS
+    if (typeof inline === 'string' && inline.trim() !== '') {
+      return normalizeCombos(JSON.parse(inline))
+    }
+    const file = combosFilePath()
+    if (!file) return []
+    if (!fs.existsSync(file)) return []
+    return normalizeCombos(JSON.parse(fs.readFileSync(file, 'utf8')))
+  } catch (err) {
+    seam.log(`combo config ignored: ${err?.message || err}`)
+    return []
+  }
+}
+
+/** 目录 + 当前配置生成的组合虚拟模型。 */
+async function catalogWithCombos() {
+  const base = await fetchCatalog()
+  const definitions = loadComboDefinitions()
+  if (definitions.length === 0) return { items: base, combos: [] }
+  pruneRotation(definitions)
+  const combos = buildComboCatalog(definitions, base)
+  return { items: [...base, ...combos], combos }
+}
+
+function syntheticOpenRouter(id) {
+  return {
+    id,
+    upstreamId: id,
+    lane: 'openrouter',
+    name: id,
+    context: null,
+    maxOutput: null,
+    price: { input: null, output: null },
+    free: false,
+    vision: false,
+    reasoning: false,
+    tools: false,
+    mayTrainOnYourPrompts: false,
+  }
+}
+
+function upstreamRequest(entry, wantedStream) {
+  const def = LANE_DEFINITIONS[entry.lane]
+  const headers = {
+    'content-type': 'application/json',
+    accept: wantedStream ? 'text/event-stream' : 'application/json',
+    'user-agent': seam.userAgent(),
+  }
+  if (entry.lane === 'openrouter') {
+    if (!KEY) return { error: 'OPENROUTER_API_KEY 未配置' }
+    headers.authorization = ['Bea', 'rer ', KEY].join('')
+  } else if (entry.lane === 'opencode') {
+    headers.authorization = ['Bea', 'rer ', 'public'].join('')
+  } else if (entry.lane === 'kilo') {
+    headers['http-referer'] = 'https://kilo.ai/'
+    headers['x-title'] = 'Open Token'
+  }
+  return { url: `${def.base}${def.chatPath}`, headers }
+}
+
+function noteOutcome(entry, model, state, startedAt, retryAfter, payload) {
+  availability.record(model, state, startedAt, retryAfter)
+  if (entry.lane !== 'opencode') return
+  const message = payload?.error?.message ?? payload?.message ?? ''
+  if (state === 'throttled') breakers.trip('opencode', { retryAfter, message })
+  else if (state === 'lane-locked') breakers.lock('opencode', { message })
+  else if (state === 'available') breakers.clear('opencode')
+}
+
+function laneGate(entry, manual) {
+  if (entry.lane !== 'opencode' || manual) return null
+  const state = breakers.get('opencode')
+  if (state.state === 'quota') {
+    const seconds = Math.max(1, Math.ceil((state.retryAt - Date.now()) / 1000))
+    return {
+      status: 429,
+      headers: { 'retry-after': String(seconds) },
+      body: JSON.stringify({
+        error: { message: 'Free-tier lane is cooling down after an upstream rate limit', type: 'rate_limit_error', code: 'lane_cooldown' },
+      }),
+    }
+  }
+  if (state.state === 'locked') {
+    return {
+      status: 403,
+      headers: {},
+      body: JSON.stringify({
+        error: { message: 'Free-tier lane refused this client', type: 'permission_error', code: 'lane_locked' },
+      }),
+    }
+  }
+  return null
+}
+
+function modelGate(model, manual) {
+  if (manual) return null
+  const verdict = availability.get(model)
+  if (verdict.state === 'throttled') {
+    const seconds = Math.max(1, Math.ceil((verdict.retryAt - Date.now()) / 1000))
+    return {
+      status: 429,
+      headers: { 'retry-after': String(seconds) },
+      body: JSON.stringify({
+        error: { message: 'Model is cooling down after an upstream rate limit', type: 'rate_limit_error', code: 'model_cooldown' },
+      }),
+    }
+  }
+  return null
+}
+
+function sendAttemptError(res, last) {
+  if (res.headersSent) {
+    res.end()
+    return
+  }
+  const body = last?.body ?? JSON.stringify({
+    error: { message: 'All combo candidates failed', type: 'upstream_error', code: 'combo_exhausted' },
+  })
+  res.writeHead(last?.status ?? 502, {
+    'content-type': last?.contentType || 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...(last?.headers || {}),
+  })
+  res.end(body)
+}
+
+/**
+ * 运行一个组合链。任何候选在产生正文/工具调用增量之前失败，都整段丢弃并尝试下一环。
+ * 一旦已向客户端提交输出，后续失败只能按普通流错误结束，绝不重放已输出正文。
+ */
+async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
+  const chain = comboChain(entry, catalog)
+  if (chain.length === 0) {
+    return json(res, 503, {
+      error: { message: `组合 ${entry.id} 当前没有可用成员`, type: 'configuration_error', code: 'combo_empty' },
+    })
+  }
+  const wantedStream = payload.stream === true
+  const startedCombo = Date.now()
+  let last = null
+
+  for (const candidate of chain) {
+    if (res.destroyed) return
+    const local = laneGate(candidate, manual) || modelGate(candidate.id, manual)
+    if (local) {
+      last = { status: local.status, headers: local.headers, body: local.body }
+      continue
+    }
+    if (!manual) {
+      const verdict = availability.get(candidate.id).state
+      if (verdict === 'unavailable' || verdict === 'lane-locked' || verdict === 'region-blocked') continue
+    }
+
+    const upstream = upstreamRequest(candidate, wantedStream)
+    if (upstream.error) {
+      last = { status: 401, body: JSON.stringify({ error: { message: upstream.error, type: 'auth_error' } }) }
+      continue
+    }
+
+    const startedAt = Date.now()
+    seam.log(`combo=${entry.id} try lane=${candidate.lane} model=${candidate.upstreamId}`)
+    let response
+    try {
+      response = await fetch(upstream.url, {
+        method: 'POST',
+        headers: upstream.headers,
+        body: JSON.stringify({ ...payload, model: candidate.upstreamId }),
+        redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(300_000)]),
+      })
+    } catch (err) {
+      last = {
+        status: 502,
+        body: JSON.stringify({ error: { message: `候选 ${candidate.id} 请求失败: ${err?.message || err}`, type: 'upstream_error' } }),
+      }
+      continue
+    }
+
+    const retryAfter = response.headers.get('retry-after')
+    const contentType = response.headers.get('content-type') || ''
+    const isStream = contentType.includes('text/event-stream')
+
+    if (!response.ok) {
+      const text = await response.text()
+      let parsed
+      try { parsed = JSON.parse(text) } catch {}
+      const state = classify(response.status, parsed)
+      noteOutcome(candidate, candidate.id, state, startedAt, retryAfter, parsed)
+      last = {
+        status: response.status,
+        headers: retryAfter ? { 'retry-after': retryAfter } : {},
+        contentType: 'application/json; charset=utf-8',
+        body: text,
+      }
+      continue
+    }
+
+    if (isStream && response.body) {
+      const verdict = createStreamVerdict()
+      const reader = response.body.getReader()
+      const buffered = []
+      let committed = false
+      let streamError = false
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!value) continue
+          verdict.write(value)
+          if (!committed) {
+            buffered.push(value)
+            if (verdict.outputStarted()) {
+              res.writeHead(response.status, {
+                'content-type': 'text/event-stream; charset=utf-8',
+                'cache-control': 'no-store',
+                connection: 'keep-alive',
+                ...(retryAfter ? { 'retry-after': retryAfter } : {}),
+              })
+              for (const chunk of buffered.splice(0)) res.write(chunk)
+              committed = true
+            } else if (verdict.errored()) {
+              streamError = true
+              await reader.cancel().catch(() => {})
+              break
+            }
+          } else if (!res.write(value)) {
+            await once(res, 'drain')
+          }
+        }
+      } catch (err) {
+        if (!committed) {
+          await reader.cancel().catch(() => {})
+          last = {
+            status: 502,
+            body: JSON.stringify({ error: { message: `候选 ${candidate.id} 流读取失败: ${err?.message || err}`, type: 'upstream_error' } }),
+          }
+          continue
+        }
+        res.end()
+        noteOutcome(candidate, candidate.id, 'unknown', startedAt, retryAfter)
+        availability.record(entry.id, 'unknown', startedAt)
+        return
+      }
+
+      if (committed) {
+        res.end()
+        const state = verdict.finish()
+        noteOutcome(candidate, candidate.id, state, startedAt, retryAfter)
+        availability.record(entry.id, state === 'available' ? 'available' : 'unknown', startedAt)
+        return
+      }
+
+      const state = verdict.finish()
+      noteOutcome(candidate, candidate.id, state, startedAt, retryAfter)
+      last = {
+        status: 502,
+        body: JSON.stringify({
+          error: {
+            message: streamError ? `候选 ${candidate.id} 在输出前返回流内错误` : `候选 ${candidate.id} 未产出正文`,
+            type: 'upstream_error',
+            code: 'combo_candidate_empty',
+          },
+        }),
+      }
+      continue
+    }
+
+    const text = await response.text()
+    let parsed
+    try { parsed = JSON.parse(text) } catch {}
+    const state = classify(response.status, parsed)
+    noteOutcome(candidate, candidate.id, state, startedAt, retryAfter, parsed)
+    if (state === 'available') {
+      res.writeHead(response.status, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        ...(retryAfter ? { 'retry-after': retryAfter } : {}),
+      })
+      res.end(text)
+      availability.record(entry.id, 'available', startedAt)
+      return
+    }
+    last = {
+      status: 502,
+      body: JSON.stringify({
+        error: { message: `候选 ${candidate.id} 未产出可用响应`, type: 'upstream_error', code: 'combo_candidate_empty' },
+      }),
+    }
+  }
+
+  availability.record(entry.id, 'unknown', startedCombo)
+  return sendAttemptError(res, last)
+}
+
+const collectText = async (stream) => {
+  const chunks = []
+  for await (const chunk of stream) chunks.push(Buffer.from(chunk))
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+function localChat(payload, clientRes) {
+  return new Promise((resolve, reject) => {
+    const body = Buffer.from(JSON.stringify(payload))
+    const abort = () => { if (!clientRes.writableEnded) localReq.destroy() }
+    const localReq = http.request({
+      host: '127.0.0.1',
+      port: server.address()?.port || PORT,
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': body.length },
+    }, (response) => {
+      response.once('close', () => clientRes.off('close', abort))
+      resolve(response)
+    })
+    clientRes.once('close', abort)
+    localReq.on('error', reject)
+    localReq.end(body)
+  })
+}
+
+function errorEnvelope(protocol, status, text) {
+  let parsed
+  try { parsed = JSON.parse(text) } catch {}
+  const message = parsed?.error?.message || text.slice(0, 500) || `HTTP ${status}`
+  const type = parsed?.error?.type || parsed?.error?.code || 'upstream_error'
+  const code = parsed?.error?.code || parsed?.error?.type || 'upstream_error'
+  if (protocol === 'anthropic') {
+    const type = status === 429 ? 'rate_limit_error'
+      : status === 401 ? 'authentication_error'
+        : status === 403 ? 'permission_error'
+          : status === 400 ? 'invalid_request_error' : 'api_error'
+    return { type: 'error', error: { type, message } }
+  }
+  return { error: { message, type, code } }
+}
+
+function protocolErrorStatus(status, text, protocol, headers = {}) {
+  const envelope = errorEnvelope(protocol, status, text)
+  return {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers },
+    body: JSON.stringify(envelope),
+  }
+}
+
+function sendProtocolError(res, error) {
+  res.writeHead(error.status, error.headers)
+  res.end(error.body)
+}
+
+function feedChatCompletion(writer, chat) {
+  const choice = chat?.choices?.[0] ?? {}
+  const message = choice.message ?? {}
+  const delta = {}
+  if (typeof message.content === 'string' && message.content !== '') delta.content = message.content
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content !== '') {
+    delta.reasoning_content = message.reasoning_content
+  }
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    delta.tool_calls = message.tool_calls.map((call, index) => ({
+      index,
+      id: call.id,
+      type: 'function',
+      function: { name: call.function?.name, arguments: call.function?.arguments || '' },
+    }))
+  }
+  writer.onData({
+    choices: [{ delta, finish_reason: choice.finish_reason ?? null }],
+    ...(chat?.usage ? { usage: chat.usage } : {}),
+  })
+}
+
+async function handleResponses(req, res) {
+  const raw = await readBody(req)
+  let body
+  try { body = JSON.parse(raw.toString('utf8')) } catch {
+    return json(res, 400, { error: { message: '请求体不是合法 JSON', type: 'invalid_request_error' } })
+  }
+  if (typeof body?.model !== 'string' || body.model === '') {
+    return json(res, 400, { error: { message: '缺少 model 字段', type: 'invalid_request_error' } })
+  }
+  let localRes
+  try {
+    localRes = await localChat(responsesRequestToChat(body), res)
+  } catch (err) {
+    return json(res, 502, { error: { message: String(err?.message || err), type: 'upstream_error' } })
+  }
+  const headers = {}
+  if (localRes.headers['retry-after']) headers['retry-after'] = localRes.headers['retry-after']
+  const contentType = String(localRes.headers['content-type'] || '')
+  if (localRes.statusCode >= 400) {
+    const text = await collectText(localRes)
+    return sendProtocolError(res, protocolErrorStatus(localRes.statusCode, text, 'responses', headers))
+  }
+  const wantsStream = body.stream === true
+  if (wantsStream && contentType.includes('text/event-stream')) {
+    const writer = createResponsesStream(res, { model: body.model })
+    const reader = createChatSSEReader(writer.onData)
+    writer.start()
+    try {
+      for await (const chunk of localRes) reader.write(chunk)
+      reader.end()
+      writer.finish()
+    } catch (err) {
+      writer.onData({ error: { message: String(err?.message || err) } })
+      writer.finish()
+    }
+    return
+  }
+  const text = await collectText(localRes)
+  let chat
+  try { chat = JSON.parse(text) } catch {
+    return sendProtocolError(res, protocolErrorStatus(502, 'Chat response was not JSON', 'responses'))
+  }
+  if (wantsStream) {
+    const writer = createResponsesStream(res, { model: body.model })
+    writer.start()
+    feedChatCompletion(writer, chat)
+    writer.finish()
+    return
+  }
+  return json(res, 200, chatToResponses(chat, { model: body.model }))
+}
+
+async function handleMessages(req, res) {
+  const raw = await readBody(req)
+  let body
+  try { body = JSON.parse(raw.toString('utf8')) } catch {
+    return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: '请求体不是合法 JSON' } })
+  }
+  if (typeof body?.model !== 'string' || body.model === '') {
+    return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: '缺少 model 字段' } })
+  }
+  let localRes
+  try {
+    localRes = await localChat(anthropicRequestToChat(body), res)
+  } catch (err) {
+    return json(res, 502, { type: 'error', error: { type: 'api_error', message: String(err?.message || err) } })
+  }
+  const headers = {}
+  if (localRes.headers['retry-after']) headers['retry-after'] = localRes.headers['retry-after']
+  const contentType = String(localRes.headers['content-type'] || '')
+  if (localRes.statusCode >= 400) {
+    const text = await collectText(localRes)
+    return sendProtocolError(res, protocolErrorStatus(localRes.statusCode, text, 'anthropic', headers))
+  }
+  const wantsStream = body.stream === true
+  if (wantsStream && contentType.includes('text/event-stream')) {
+    const writer = createAnthropicStream(res, { model: body.model })
+    const reader = createChatSSEReader(writer.onData)
+    writer.start()
+    try {
+      for await (const chunk of localRes) reader.write(chunk)
+      reader.end()
+      writer.finish()
+    } catch (err) {
+      writer.onData({ error: { message: String(err?.message || err) } })
+      writer.finish()
+    }
+    return
+  }
+  const text = await collectText(localRes)
+  let chat
+  try { chat = JSON.parse(text) } catch {
+    return sendProtocolError(res, protocolErrorStatus(502, 'Chat response was not JSON', 'anthropic'))
+  }
+  if (wantsStream) {
+    const writer = createAnthropicStream(res, { model: body.model })
+    writer.start()
+    feedChatCompletion(writer, chat)
+    writer.finish()
+    return
+  }
+  return json(res, 200, chatToAnthropic(chat, { model: body.model }))
+}
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || '/', `http://${HOST}:${PORT}`)
@@ -88,19 +664,39 @@ const server = http.createServer(async (req, res) => {
         key_suffix: mask(KEY),
         allowlist: ALLOW.length ? ALLOW : 'all',
         catalog_age_ms: cacheAgeMs(),
-        upstream: 'openrouter',
+        lanes: enabledLanes(),
+        lane_breakers: Object.fromEntries(enabledLanes().map(lane => [lane, breakers.get(lane)])),
+        state_file: stateFile ? 'enabled' : 'disabled',
       })
     }
 
     if (route === 'GET /v1/models') {
       const all = url.searchParams.get('all') === '1'
-      const items = all ? await fetchCatalog() : await freeModels()
-      return json(res, 200, { object: 'list', data: items.map(toModelObject) })
+      const { items: full } = await catalogWithCombos()
+      const items = (all ? full : full.filter(m => m.free || m.lane === 'combo'))
+        .filter(m => !ALLOW.length || ALLOW.includes(m.id))
+      const visible = all ? items : availability.picker(items)
+      return json(res, 200, { object: 'list', data: visible.map(toModelObject) })
+    }
+
+    if (route === 'POST /v1/responses') {
+      return await handleResponses(req, res)
+    }
+
+    if (route === 'POST /v1/messages/count_tokens') {
+      const raw = await readBody(req)
+      let body
+      try { body = JSON.parse(raw.toString('utf8')) } catch {
+        return json(res, 400, { type: 'error', error: { type: 'invalid_request_error', message: '请求体不是合法 JSON' } })
+      }
+      return json(res, 200, countTokens(body))
+    }
+
+    if (route === 'POST /v1/messages') {
+      return await handleMessages(req, res)
     }
 
     if (route === 'POST /v1/chat/completions') {
-      if (!KEY) return json(res, 401, { error: { message: 'OPENROUTER_API_KEY 未配置', type: 'auth_error' } })
-
       const raw = await readBody(req)
       let payload
       try {
@@ -117,35 +713,76 @@ const server = http.createServer(async (req, res) => {
         return json(res, 403, { error: { message: `模型 ${model} 不在白名单内`, type: 'permission_error' } })
       }
 
-      const wantedStream = payload.stream === true
-      seam.log(`proxy ${model} stream=${wantedStream}`)
+      const { items: catalogItems } = await catalogWithCombos()
+      const entry = catalogItems.find(m => m.id === model)
+        ?? (model.startsWith('opencode/') || model.startsWith('kilo/') || model.startsWith('combo:')
+          ? null : syntheticOpenRouter(model))
+      if (!entry) {
+        return json(res, 404, { error: { message: `未知模型 ${model}`, type: 'invalid_request_error' } })
+      }
+      if (entry.lane === 'openrouter' && !KEY) {
+        return json(res, 401, { error: { message: 'OPENROUTER_API_KEY 未配置', type: 'auth_error' } })
+      }
 
-      const upstream = await fetch(UPSTREAM, {
+      const manual = isManualProbe(req)
+      const controller = new AbortController()
+      const abortOnClientClose = () => { if (!res.writableEnded) controller.abort() }
+      res.once('close', abortOnClientClose)
+
+      if (entry.lane === 'combo') {
+        return await runCombo(entry, payload, req, res, {
+          manual,
+          signal: controller.signal,
+          catalog: catalogItems,
+        })
+      }
+
+      const gate = laneGate(entry, manual) || modelGate(model, manual)
+      if (gate) {
+        return json(res, gate.status, JSON.parse(gate.body), gate.headers)
+      }
+
+      const wantedStream = payload.stream === true
+      seam.log(`proxy lane=${entry.lane} model=${entry.upstreamId} stream=${wantedStream}${manual ? ' manual=1' : ''}`)
+
+      const upstream = upstreamRequest(entry, wantedStream)
+      if (upstream.error) return json(res, 401, { error: { message: upstream.error, type: 'auth_error' } })
+
+      const startedAt = Date.now()
+      const upstreamPayload = JSON.stringify({ ...payload, model: entry.upstreamId })
+      const response = await fetch(upstream.url, {
         method: 'POST',
-        headers: {
-          // 拼接构造，避免凭据被工具层改写
-          authorization: ['Bea', 'rer ', KEY].join(''),
-          'content-type': 'application/json',
-          'user-agent': seam.userAgent(),
-        },
-        body: raw,
-        signal: AbortSignal.timeout(300_000),
+        headers: upstream.headers,
+        body: upstreamPayload,
+        redirect: 'error',
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(300_000)]),
       })
 
-      const isStream = (upstream.headers.get('content-type') || '').includes('text/event-stream')
+      const retryAfter = response.headers.get('retry-after')
+      const isStream = (response.headers.get('content-type') || '').includes('text/event-stream')
 
-      if (isStream && upstream.body) {
-        res.writeHead(upstream.status, {
+      if (isStream && response.body) {
+        res.writeHead(response.status, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-store',
           connection: 'keep-alive',
+          ...(retryAfter ? { 'retry-after': retryAfter } : {}),
         })
-        Readable.fromWeb(upstream.body).pipe(res)
+        const streamVerdict = createStreamVerdict()
+        const inspect = new Transform({
+          transform(chunk, _encoding, done) { streamVerdict.write(chunk); done(null, chunk) },
+        })
+        pipeline(Readable.fromWeb(response.body), inspect, res, error => {
+          if (!error) noteOutcome(entry, model, response.ok ? streamVerdict.finish() : classify(response.status), startedAt, retryAfter)
+        })
         return
       }
 
-      const text = await upstream.text()
-      res.writeHead(upstream.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      const text = await response.text()
+      let result
+      try { result = JSON.parse(text) } catch {}
+      noteOutcome(entry, model, classify(response.status, result), startedAt, retryAfter, result)
+      res.writeHead(response.status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...(retryAfter ? { 'retry-after': retryAfter } : {}) })
       return res.end(text)
     }
 
@@ -159,11 +796,14 @@ const server = http.createServer(async (req, res) => {
 })
 
 server.listen(PORT, HOST, () => {
-  const line = `listening http://${HOST}:${PORT} · key=${mask(KEY)} · allowlist=${ALLOW.length ? ALLOW.length + ' 个' : '全部'}`
+  const line = `listening http://${HOST}:${PORT} · key=${mask(KEY)} · lanes=${enabledLanes().join(',')} · allowlist=${ALLOW.length ? ALLOW.length + ' 个' : '全部'}`
   console.error(`[fmr] ${line}`)
-  if (!KEY) console.error('[fmr] 警告：OPENROUTER_API_KEY 未设置，/v1/chat/completions 将返回 401')
+  if (!KEY) console.error('[fmr] 警告：OPENROUTER_API_KEY 未设置，OpenRouter 车道聊天请求将返回 401；公共免费车道不需要它')
 })
 
-const shutdown = () => server.close(() => process.exit(0))
+const shutdown = () => {
+  try { persistState() } catch {}
+  server.close(() => process.exit(0))
+}
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
