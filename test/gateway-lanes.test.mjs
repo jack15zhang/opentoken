@@ -26,7 +26,10 @@ globalThis.fetch = async (url, options = {}) => {
   append({ url, method, model: body?.model || null, auth: options.headers?.authorization || null,
     xTitle: options.headers?.['x-title'] || null, referer: options.headers?.['http-referer'] || null });
   if (method === 'GET' && url === 'https://openrouter.ai/api/v1/models') {
-    return Response.json({ data: [{ id: 'meta/free', pricing: { prompt: '0', completion: '0' } }] });
+    return Response.json({ data: [
+      { id: 'meta/free', pricing: { prompt: '0', completion: '0' } },
+      { id: 'muse/free', pricing: { prompt: '0', completion: '0' } },
+    ] });
   }
   if (method === 'GET' && url === 'https://opencode.ai/inference/v1/models') {
     const zero = { text: { input: { price: 0 }, output: { price: 0 } } };
@@ -55,6 +58,11 @@ globalThis.fetch = async (url, options = {}) => {
   if (method === 'POST' && url === 'https://ai-gateway.kilo.ai/api/v1/chat/completions') {
     return Response.json({ choices: [{ message: { content: 'OK' } }] });
   }
+  if (method === 'POST' && url === 'https://openrouter.ai/api/v1/chat/completions') {
+    // 只有 meta 模型限流，muse 始终正常：用于验证 OpenRouter 的 429 不会锁整条车道。
+    if (body?.model === 'meta/free') return Response.json({ error: { message: 'rate limited', type: 'rate_limit' } }, { status: 429, headers: { 'retry-after': '60' } });
+    return Response.json({ choices: [{ message: { content: 'OK' } }] });
+  }
   return Response.json({ choices: [{ message: { content: 'OK' } }] });
 };`
 
@@ -66,7 +74,7 @@ async function freePort() {
   return port
 }
 
-async function startGateway(t, { stateFile, attemptsFile }) {
+async function startGateway(t, { stateFile, attemptsFile, apiKey = '' }) {
   const port = await freePort()
   const origin = `http://127.0.0.1:${port}`
   const base = `${origin}/v1`
@@ -75,7 +83,7 @@ async function startGateway(t, { stateFile, attemptsFile }) {
     env: {
       ...runEnv,
       HOST: '127.0.0.1', PORT: String(port), MODELS: '',
-      OPENROUTER_API_KEY: '', OPEN_TOKEN_LANES: '',
+      OPENROUTER_API_KEY: apiKey, OPEN_TOKEN_LANES: '',
       OPEN_TOKEN_STATE_FILE: stateFile,
       OPEN_TOKEN_SHORTLIST_FILE: '',
       MOCK_ATTEMPTS_FILE: attemptsFile,
@@ -116,6 +124,7 @@ test('keyless lanes route, trip the OpenCode lane breaker, persist across restar
   assert.deepEqual(ids.sort(), [
     'kilo/kilo-auto/free',
     'meta/free',
+    'muse/free',
     'opencode/oc-limit-free',
     'opencode/oc-lock-free',
     'opencode/oc-ok-free',

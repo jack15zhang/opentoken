@@ -350,9 +350,11 @@ function noteOutcome(entry, model, state, startedAt, retryAfter, payload) {
     breakers.clear(entry.lane)
     return
   }
-  // 只有 OpenCode 的锁由整个出口共享；Kilo 的推广额度墙也按车道记，但表现为 quota 冷却。
-  if (state === 'lane-locked') breakers.lock(entry.lane, { message })
-  else if (state === 'throttled' || (entry.lane === 'kilo' && state === 'quota-exhausted')) {
+  // 只有按出口共享额度的车道才需要车道级断路器；OpenRouter 的 429 只让单个模型冷却。
+  if (state === 'lane-locked' && entry.lane === 'opencode') breakers.lock(entry.lane, { message })
+  else if (entry.lane === 'opencode') {
+    if (state === 'throttled') breakers.trip(entry.lane, { retryAfter, message })
+  } else if (entry.lane === 'kilo' && state === 'quota-exhausted') {
     breakers.trip(entry.lane, { retryAfter, message })
   }
 }
