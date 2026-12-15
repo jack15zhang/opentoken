@@ -6,11 +6,11 @@
 
 | 功能面 | 上游能力 | open-token 当前状态 / 验收差距 |
 |---|---|---|
-| 发现与选型 | 免费车道和 Kilo 免费池；探测、状态显示、选模型 | 已接入并部署 OpenRouter、OpenCode 公共免密目录、Kilo `isFree` 免费池；支持车道命名空间、能力/隐私字段、状态持久化、OpenCode 车道断路。地区分组 UI、手动测速和完整选择器排序仍未对齐 |
+| 发现与选型 | 免费车道和 Kilo 免费池；探测、状态显示、选模型 | 已接入并部署 OpenRouter、OpenCode 公共免密目录、Kilo `isFree` 免费池；支持车道命名空间、能力/隐私字段、状态持久化、OpenCode 车道断路。`/v1/models` 支持 `region=1` 暴露地区受限项、`sort=name|lane|availability`；`npm run probe` 输出首包/总耗时与 tokens/sec。完整选择器 UI 仍未对齐 |
 | 聚合与自带凭据 | 多提供方注册、发现、测试、Base URL 覆盖 | 仍只有 OpenRouter 自带 Key 车道；77 家提供商注册表、发现/测试/Base URL、本地模型与订阅未实现 |
 | 路由与恢复 | `combo:<name>`、正文输出前失效降级、受限的自动恢复 | 已实现 fallback / round-robin、嵌套组合、正文前降级、已输出正文不重放；smart/usage/pace 与纯思考同模型受限恢复待做 |
-| 协议和网关 | Chat Completions、Responses、Anthropic Messages；本地客户端接入 | 三种网关入口已实现并部署（JSON/SSE、工具调用、thinking、本地 `count_tokens`）；OpenCode 按模型选择出站协议、鉴权围栏和客户端配方未完成 |
-| 推理与上下文 | 推理档位、预算、工具输出压缩、可选 Headroom | 未实现；需校验不改变工具调用语义、不向未授权端点发上下文 |
+| 协议和网关 | Chat Completions、Responses、Anthropic Messages；本地客户端接入 | 三种网关入口已实现并部署（JSON/SSE、工具调用、thinking、本地 `count_tokens`）；OpenCode 按 listing 的 `recommended_api` 选择 Chat/Responses/Messages 出站并转回 Chat，`systemone` 仍未实现 |
+| 推理与上下文 | 推理档位、预算、工具输出压缩、可选 Headroom | 工具输出压缩已实现（默认开启，报错原样保留）；推理档位只透传 `reasoning_effort`/Responses `reasoning.effort`，预算、Anthropic thinking 映射和 Headroom 未完成 |
 | 用量与操作界面 | 模型选择器、路由配置、用量看板、逐请求日志与设置 | OpenClaw 模型列表可用；其余缺失。使用受支持的 OpenClaw 界面和机制，不照搬 dsh 私有接口 |
 | 扩展与运维 | 扩展中心、签名校验、公告、更新与回滚 | 未实现；默认沿用 OpenClaw 的受管安装、更新和审批，不引入独立后台远程更新 |
 | 账号、订阅和 EAC | 外部账号渠道、积分、EAC、订阅及本地模型工作台 | 非默认迁移范围；官方授权且本人持有的凭据可单独评估；不迁移自动注册、账号池、刷积分、绕额度或提取其他应用登录态 |
@@ -26,13 +26,16 @@
 
 ## 第二阶段：免密车道、组合路由与协议桥接（已部署到本机）
 
-### 离线通过（22/22）
+### 离线通过（29/29）
 
 - **车道目录**：`openrouter/` 保留原 id；OpenCode 加 `opencode/`、Kilo 加 `kilo/` 前缀；OpenRouter 与保留前缀冲突时改加 `openrouter/`。OpenCode 按上游 f1445642 的 `isFreeLane` 规则筛选；Kilo 按 `isFree:true` 筛选。目录刷新只发 GET，不触发推理。
 - **OpenCode 车道断路**：真实 429 按出口开窗；无 `Retry-After` 默认 6 小时，有值封顶 30 分钟，与上游 `laneWindowFor` 一致。`403 FreeTierError` 是独立车道锁。断路窗口内本地直接返回 429 `lane_cooldown`，不发上游；手动探测可显式放行并在成功后清窗。
 - **持久化**：模型状态和车道断路窗口写入 `~/.local/state/open-token/state.json`（可用 `OPEN_TOKEN_STATE_FILE` 覆盖；空值关闭），0600 权限、原子替换，不含凭据或对话。测试覆盖重启后继续拒绝，直到手动探测恢复。
 - **组合路由**：`combo:<name>` 虚拟模型，支持 `fallback` 与 `round-robin`（含 stickyLimit）、嵌套组合、成员缺失丢弃、容量取交集、`combo` 不被 picker 隐藏。SSE 候选在出现正文/工具调用增量前失败会整段丢弃并换下一环；思考增量不算正文；一旦输出已提交，后续错误只按正常流结束，不跨模型重放。
 - **协议入口**：新增 `POST /v1/responses`、`POST /v1/messages`、`POST /v1/messages/count_tokens`。覆盖文本、工具调用、thinking、图像块基本转换、JSON 与 SSE 事件、错误信封和本地 token 估算。所有入口复用同一个 Chat 转发器，因此也继承车道断路、组合路由和状态记录。
+- **出站协议**：OpenCode 模型按 listing 的 `recommended_api` 走 `responses` 或 `messages` 端点；请求由 Chat 转换过去，响应再转回 Chat，流式客户端收到合成 Chat SSE。`systemone` 仍按 Chat 处理，尚未实现专用协议。
+- **视图与测速**：`/v1/models` 新增 `region=1` 与 `sort=name|lane|availability`；`npm run probe` 输出 `firstEventMs`、`elapsedMs`、`outputTokens`、`tokensPerSec`。
+- **工具压缩**：请求发出前压缩 `role:"tool"` 的长输出，折叠重复行、截断超长行；报错结果原样保留，`OPEN_TOKEN_COMPRESS_TOOL_OUTPUT=0` 可关闭。
 
 ### 真实联通（隔离端口 + 部署后运行实例）
 
@@ -62,15 +65,16 @@
 - [x] OpenRouter 零价判定、目录刷新不触发推理、手动单模型探测、429/临时故障/404/恢复与全批兜底。
 - [x] OpenCode / Kilo 免密目录与路由、车道断路（6h 默认 / 30m 封顶）、FreeTierError 车道锁、状态持久化、重启恢复。
 - [x] `combo:<name>` fallback / round-robin、正文前降级、已输出不重放、SSE 思考/错误边界与测试。
-- [x] `/v1/responses`、`/v1/messages`、`/v1/messages/count_tokens`，JSON/SSE、工具调用、thinking、基础多模态与错误信封，离线 22/22 通过。
+- [x] `/v1/responses`、`/v1/messages`、`/v1/messages/count_tokens`，JSON/SSE、工具调用、thinking、基础多模态与错误信封。
+- [x] OpenCode `responses`/`messages` 出站协议、`/v1/models` 地区与排序视图、`probe` 延迟/吞吐指标、工具输出压缩；离线 29/29 通过。
 - [x] 隔离端口真实目录（40 候选）、Kilo Chat/Anthropic/Responses 联通；OpenCode 429 断路与本地拒绝验证。
 - [x] 提交 `0c61c09` 已推送到 GitHub `main`；8799 网关已重启为新版；OpenClaw 插件 generation 4 已安装并加载。
 
 ### 剩余工作（按依赖顺序）
 
-- [ ] **P0 剩余**：地区受限分组、完整排序、手动测速、逐项探测记录、OpenCode 非 Chat 出站协议；补正常/404/断网/恢复的更完整实测。
+- [ ] **P0 剩余**：OpenCode `systemone` 出站协议、完整选择器 UI、逐项探测记录、正常/404/断网/恢复的更完整实测。
 - [ ] **P1 剩余**：smart/usage/pace、纯思考 EOF/空停同模型受限恢复、用户取消与流截断细粒度验收、完整多模态/工具兼容回归。
-- [ ] **P2 渠道、推理与上下文**：对齐官方授权的自带 Key 渠道、提供方发现/测试及 Base URL 设置；评估本地模型和订阅接入；补推理档位、输出预算、工具输出压缩、可选本地 Headroom。
+- [ ] **P2 渠道、推理与上下文**：对齐官方授权的自带 Key 渠道、提供方发现/测试及 Base URL 设置；评估本地模型和订阅接入；补推理档位/输出预算/Anthropic thinking 映射；工具输出压缩已完成，可选本地 Headroom 未做。
 - [ ] **P3 OpenClaw 界面与运维**：迁移模型选择器、渠道与路由设置、用量看板、日志、网关鉴权和客户端接入；评估受管插件扩展、签名校验、公告、更新与回滚的 OpenClaw 等效实现。
 - [ ] **全程验收**：按固定上游版本建立对照测试；完成真实上游调用、跨宿主兼容验证、第三方许可证与来源核对、打包/安装/升级/回滚检查。分别记录「离线通过」「真实联通」「已部署」。
 

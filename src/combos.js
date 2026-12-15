@@ -127,6 +127,7 @@ export function buildComboCatalog(combos, catalog) {
       vision: members.some(m => m.vision === true),
       reasoning: members.some(m => m.reasoning === true),
       tools: members.every(m => m.tools === true),
+      wire: 'chat',
       mayTrainOnYourPrompts: members.some(m => m.mayTrainOnYourPrompts === true),
     }
     built.set(combo.id, entry)

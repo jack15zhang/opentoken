@@ -31,15 +31,21 @@ import { fetchCatalog, cacheAgeMs, LANE_DEFINITIONS, enabledLanes } from './cata
 import { classify, createAvailability, createStreamVerdict } from './availability.js'
 import { createLaneBreakers } from './breakers.js'
 import { buildComboCatalog, comboChain, normalizeCombos, pruneRotation } from './combos.js'
+import { compressToolMessages } from './compress.js'
 import {
+  anthropicToChatCompletion,
   anthropicRequestToChat,
+  chatRequestToAnthropic,
+  chatRequestToResponses,
   chatToAnthropic,
   chatToResponses,
   countTokens,
   createAnthropicStream,
   createChatSSEReader,
   createResponsesStream,
+  responsesToChatCompletion,
   responsesRequestToChat,
+  writeChatAsSSE,
 } from './protocols.js'
 
 const HOST = process.env.HOST || '127.0.0.1'
@@ -149,6 +155,8 @@ const toModelObject = (m) => ({
   name: m.name,
   lane: m.lane,
   upstream_id: m.upstreamId,
+  group: availability.get(m.id).state === 'region-blocked'
+    ? 'region-limited' : m.lane === 'combo' ? 'combo' : m.lane,
   context_length: m.context,
   max_output_tokens: m.maxOutput,
   availability: availability.get(m.id),
@@ -156,6 +164,7 @@ const toModelObject = (m) => ({
     vision: m.vision,
     reasoning: m.reasoning,
     tools: m.tools,
+    wire: m.wire || 'chat',
   },
   privacy: {
     may_train_on_prompts: m.mayTrainOnYourPrompts === true,
@@ -165,6 +174,26 @@ const toModelObject = (m) => ({
     completion: m.price.output === null ? null : m.price.output / 1e6,
   },
 })
+
+const LANE_ORDER = { openrouter: 0, opencode: 1, kilo: 2, combo: 3 }
+const STATE_ORDER = { available: 0, unknown: 1, throttled: 2, 'region-blocked': 3, unavailable: 4, 'lane-locked': 5 }
+
+function sortModels(items, sort) {
+  const copy = [...items]
+  if (sort === 'name') return copy.sort((a, b) => String(a.name || a.id).localeCompare(String(b.name || b.id)))
+  if (sort === 'lane') {
+    return copy.sort((a, b) => (LANE_ORDER[a.lane] ?? 9) - (LANE_ORDER[b.lane] ?? 9)
+      || String(a.name || a.id).localeCompare(String(b.name || b.id)))
+  }
+  if (sort === 'availability') {
+    return copy.sort((a, b) => {
+      const left = STATE_ORDER[availability.get(a.id).state] ?? 9
+      const right = STATE_ORDER[availability.get(b.id).state] ?? 9
+      return left - right || String(a.name || a.id).localeCompare(String(b.name || b.id))
+    })
+  }
+  return copy
+}
 
 function combosFilePath() {
   if (typeof process.env.OPEN_TOKEN_COMBOS_FILE === 'string' && process.env.OPEN_TOKEN_COMBOS_FILE.trim() !== '') {
@@ -233,7 +262,29 @@ function upstreamRequest(entry, wantedStream) {
     headers['http-referer'] = 'https://kilo.ai/'
     headers['x-title'] = 'Open Token'
   }
-  return { url: `${def.base}${def.chatPath}`, headers }
+  const wire = entry.lane === 'opencode' && ['responses', 'messages'].includes(entry.wire)
+    ? entry.wire : 'chat'
+  const path = wire === 'responses'
+    ? '/inference/openai/v1/responses'
+    : wire === 'messages' ? '/inference/anthropic/v1/messages?beta=true' : def.chatPath
+  return { url: `${def.base}${path}`, headers, wire }
+}
+
+function encodeUpstreamPayload(entry, payload, wire) {
+  const base = { ...payload, model: entry.upstreamId }
+  if (wire === 'responses') return chatRequestToResponses({ ...base, stream: false })
+  if (wire === 'messages') return chatRequestToAnthropic({ ...base, stream: false })
+  return base
+}
+
+function decodeUpstreamBody(wire, text, model) {
+  let parsed
+  try { parsed = JSON.parse(text) } catch {
+    return { error: '上游响应不是合法 JSON' }
+  }
+  if (wire === 'responses') return { chat: responsesToChatCompletion(parsed, { model }) }
+  if (wire === 'messages') return { chat: anthropicToChatCompletion(parsed, { model }) }
+  return { chat: parsed }
 }
 
 function noteOutcome(entry, model, state, startedAt, retryAfter, payload) {
@@ -342,7 +393,7 @@ async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
       response = await fetch(upstream.url, {
         method: 'POST',
         headers: upstream.headers,
-        body: JSON.stringify({ ...payload, model: candidate.upstreamId }),
+        body: JSON.stringify(encodeUpstreamPayload(candidate, payload, upstream.wire)),
         redirect: 'error',
         signal: AbortSignal.any([signal, AbortSignal.timeout(300_000)]),
       })
@@ -369,6 +420,41 @@ async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
         headers: retryAfter ? { 'retry-after': retryAfter } : {},
         contentType: 'application/json; charset=utf-8',
         body: text,
+      }
+      continue
+    }
+
+    if (upstream.wire !== 'chat') {
+      const text = await response.text()
+      const decoded = decodeUpstreamBody(upstream.wire, text, payload.model)
+      if (decoded.error) {
+        last = {
+          status: 502,
+          body: JSON.stringify({ error: { message: decoded.error, type: 'upstream_error' } }),
+        }
+        continue
+      }
+      const chat = decoded.chat
+      const state = classify(200, chat)
+      noteOutcome(candidate, candidate.id, state, startedAt, retryAfter, chat)
+      if (state === 'available') {
+        if (wantedStream) writeChatAsSSE(res, chat, retryAfter ? { 'retry-after': retryAfter } : {})
+        else {
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            ...(retryAfter ? { 'retry-after': retryAfter } : {}),
+          })
+          res.end(JSON.stringify(chat))
+        }
+        availability.record(entry.id, 'available', startedAt)
+        return
+      }
+      last = {
+        status: 502,
+        body: JSON.stringify({
+          error: { message: `候选 ${candidate.id} 未产出可用响应`, type: 'upstream_error', code: 'combo_candidate_empty' },
+        }),
       }
       continue
     }
@@ -672,10 +758,12 @@ const server = http.createServer(async (req, res) => {
 
     if (route === 'GET /v1/models') {
       const all = url.searchParams.get('all') === '1'
+      const sort = url.searchParams.get('sort') || 'recommended'
+      const exposeRegion = url.searchParams.get('region') === '1'
       const { items: full } = await catalogWithCombos()
       const items = (all ? full : full.filter(m => m.free || m.lane === 'combo'))
         .filter(m => !ALLOW.length || ALLOW.includes(m.id))
-      const visible = all ? items : availability.picker(items)
+      const visible = sortModels(all ? items : availability.picker(items, { exposeRegion }), sort)
       return json(res, 200, { object: 'list', data: visible.map(toModelObject) })
     }
 
@@ -725,12 +813,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       const manual = isManualProbe(req)
+      const outboundPayload = compressToolMessages(payload)
       const controller = new AbortController()
       const abortOnClientClose = () => { if (!res.writableEnded) controller.abort() }
       res.once('close', abortOnClientClose)
 
       if (entry.lane === 'combo') {
-        return await runCombo(entry, payload, req, res, {
+        return await runCombo(entry, outboundPayload, req, res, {
           manual,
           signal: controller.signal,
           catalog: catalogItems,
@@ -749,7 +838,7 @@ const server = http.createServer(async (req, res) => {
       if (upstream.error) return json(res, 401, { error: { message: upstream.error, type: 'auth_error' } })
 
       const startedAt = Date.now()
-      const upstreamPayload = JSON.stringify({ ...payload, model: entry.upstreamId })
+      const upstreamPayload = JSON.stringify(encodeUpstreamPayload(entry, outboundPayload, upstream.wire))
       const response = await fetch(upstream.url, {
         method: 'POST',
         headers: upstream.headers,
@@ -760,6 +849,31 @@ const server = http.createServer(async (req, res) => {
 
       const retryAfter = response.headers.get('retry-after')
       const isStream = (response.headers.get('content-type') || '').includes('text/event-stream')
+
+      if (upstream.wire !== 'chat') {
+        const text = await response.text()
+        let parsed
+        try { parsed = JSON.parse(text) } catch {}
+        if (!response.ok) {
+          noteOutcome(entry, model, classify(response.status, parsed), startedAt, retryAfter, parsed)
+          return json(res, response.status, {
+            error: {
+              message: parsed?.error?.message || parsed?.message || text.slice(0, 500) || `upstream HTTP ${response.status}`,
+              type: 'upstream_error',
+            },
+          }, retryAfter ? { 'retry-after': retryAfter } : {})
+        }
+        const decoded = decodeUpstreamBody(upstream.wire, text, model)
+        if (decoded.error) {
+          noteOutcome(entry, model, 'unknown', startedAt, retryAfter)
+          return json(res, 502, { error: { message: decoded.error, type: 'upstream_error' } })
+        }
+        const chat = decoded.chat
+        const state = classify(200, chat)
+        noteOutcome(entry, model, state, startedAt, retryAfter, chat)
+        if (wantedStream) return writeChatAsSSE(res, chat, retryAfter ? { 'retry-after': retryAfter } : {})
+        return json(res, 200, chat, retryAfter ? { 'retry-after': retryAfter } : {})
+      }
 
       if (isStream && response.body) {
         res.writeHead(response.status, {

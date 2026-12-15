@@ -115,3 +115,26 @@ test('OpenRouter ids that collide with reserved lane prefixes are namespaced', a
   assert.ok(ids.includes('opencode/big-pickle'))
   assert.ok(ids.includes('opencode/x-free'))
 })
+
+test('OpenCode outbound wire follows the listing recommended API', async (t) => {
+  resetCache()
+  resetLaneDefinitions()
+  const previousLanes = process.env.OPEN_TOKEN_LANES
+  process.env.OPEN_TOKEN_LANES = 'opencode'
+  t.after(() => {
+    if (previousLanes === undefined) delete process.env.OPEN_TOKEN_LANES
+    else process.env.OPEN_TOKEN_LANES = previousLanes
+    resetCache()
+  })
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ data: [
+    { id: 'chat-free', name: 'Chat', recommended_api: 'chat-completions', api: { 'chat-completions': {} }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+    { id: 'resp-free', name: 'Resp', recommended_api: 'responses', api: { responses: {} }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+    { id: 'msg-free', name: 'Msg', recommended_api: 'messages', api: { messages: {} }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+    { id: 'sys-free', name: 'Sys', recommended_api: 'systemone', api: { systemone: {} }, cost: { text: { input: { price: 0 }, output: { price: 0 } } } },
+  ] }))
+  const byId = new Map((await fetchCatalog()).map(m => [m.id, m]))
+  assert.equal(byId.get('opencode/chat-free').wire, 'chat')
+  assert.equal(byId.get('opencode/resp-free').wire, 'responses')
+  assert.equal(byId.get('opencode/msg-free').wire, 'messages')
+  assert.equal(byId.get('opencode/sys-free').wire, 'systemone')
+})

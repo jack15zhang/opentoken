@@ -135,6 +135,7 @@ function normalizeOpenRouter(m, id) {
     vision: inputModalities.includes('image'),
     reasoning: supported.includes('reasoning') || m?.architecture?.modality === 'text+image->text',
     tools: supported.includes('tools'),
+    wire: 'chat',
     mayTrainOnYourPrompts: false,
   }
 }
@@ -148,6 +149,13 @@ function normalizeOpenCode(row, id) {
   const inputModalities = asStringList(row?.modalities?.input)
   const tools = row?.capabilities?.tools?.supported === true
   const reasoning = row?.capabilities?.reasoning?.supported === true
+  const apiKeys = Object.keys(row?.api ?? {})
+  const recommended = typeof row?.recommended_api === 'string' ? row.recommended_api : ''
+  const wire = recommended === 'responses' || (!apiKeys.includes('chat-completions') && apiKeys.includes('responses'))
+    ? 'responses'
+    : recommended === 'messages' || (!apiKeys.includes('chat-completions') && apiKeys.includes('messages'))
+      ? 'messages'
+      : recommended === 'systemone' ? 'systemone' : 'chat'
   return {
     id,
     upstreamId: row.id,
@@ -160,6 +168,7 @@ function normalizeOpenCode(row, id) {
     vision: inputModalities.includes('image'),
     reasoning,
     tools,
+    wire,
     mayTrainOnYourPrompts: false,
   }
 }
@@ -183,6 +192,7 @@ function normalizeKilo(row, id) {
     vision: modalities.includes('image'),
     reasoning: supported.includes('reasoning') || supported.includes('include_reasoning'),
     tools: supported.includes('tools'),
+    wire: 'chat',
     mayTrainOnYourPrompts: row?.mayTrainOnYourPrompts === true,
   }
 }

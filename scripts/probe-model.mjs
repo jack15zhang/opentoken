@@ -26,7 +26,44 @@ const response = await request('chat/completions', {
   body: JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 16, stream: true }),
 })
 if (!response.body) throw new Error('No response body')
-for await (const _ of response.body) { /* drain: gateway records the full-stream verdict */ }
+const startedAt = Date.now()
+let firstEventAt = null
+let streamed = ''
+const decoder = new TextDecoder()
+for await (const chunk of response.body) {
+  if (firstEventAt === null) firstEventAt = Date.now()
+  streamed += decoder.decode(chunk, { stream: true })
+}
+streamed += decoder.decode()
+const finishedAt = Date.now()
+const events = []
+let usage = null
+let content = ''
+for (const line of streamed.split('\n')) {
+  if (!line.startsWith('data:')) continue
+  const raw = line.slice(5).trim()
+  if (raw === '' || raw === '[DONE]') continue
+  try {
+    const data = JSON.parse(raw)
+    events.push(data)
+    if (data?.usage) usage = data.usage
+    for (const choice of data?.choices ?? []) {
+      if (typeof choice?.delta?.content === 'string') content += choice.delta.content
+    }
+  } catch {}
+}
 const { availability } = await find('models?all=1') ?? {}
-console.log(JSON.stringify({ model, httpStatus: response.status, availability }))
+const outputTokens = Number(usage?.completion_tokens) || null
+const generationMs = firstEventAt === null ? null : finishedAt - firstEventAt
+console.log(JSON.stringify({
+  model,
+  httpStatus: response.status,
+  availability,
+  elapsedMs: finishedAt - startedAt,
+  firstEventMs: firstEventAt === null ? null : firstEventAt - startedAt,
+  outputTokens,
+  tokensPerSec: outputTokens !== null && generationMs ? Number((outputTokens / (generationMs / 1000)).toFixed(2)) : null,
+  contentChars: content.length,
+  events: events.length,
+}))
 if (availability?.state !== 'available') process.exitCode = 1

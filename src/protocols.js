@@ -224,6 +224,123 @@ export function chatToResponses(chat, { model } = {}) {
   }
 }
 
+/** Chat Completions 请求 -> OpenAI Responses 请求（用于 OpenCode responses 出站）。 */
+export function chatRequestToResponses(chat) {
+  const instructions = []
+  const input = []
+  for (const message of Array.isArray(chat?.messages) ? chat.messages : []) {
+    if (!isObject(message)) continue
+    if (message.role === 'system') {
+      instructions.push(textFromContent(message.content))
+      continue
+    }
+    if (message.role === 'user') {
+      const content = Array.isArray(message.content)
+        ? message.content.map(part => {
+          if (typeof part === 'string') return { type: 'input_text', text: part }
+          if (part?.type === 'text') return { type: 'input_text', text: asString(part.text) }
+          if (part?.type === 'image_url') {
+            const url = typeof part.image_url === 'string' ? part.image_url : asString(part.image_url?.url)
+            return url ? { type: 'input_image', image_url: url } : null
+          }
+          return null
+        }).filter(Boolean)
+        : [{ type: 'input_text', text: textFromContent(message.content) }]
+      input.push({ role: 'user', content })
+      continue
+    }
+    if (message.role === 'assistant') {
+      const text = textFromContent(message.content)
+      if (text !== '') input.push({ role: 'assistant', content: [{ type: 'output_text', text }] })
+      for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+        input.push({
+          type: 'function_call',
+          call_id: asString(call.id),
+          name: asString(call.function?.name),
+          arguments: asString(call.function?.arguments) || '{}',
+        })
+      }
+      continue
+    }
+    if (message.role === 'tool') {
+      input.push({
+        type: 'function_call_output',
+        call_id: asString(message.tool_call_id),
+        output: typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? ''),
+      })
+    }
+  }
+  const out = { model: chat?.model, input, stream: chat?.stream === true }
+  if (instructions.filter(Boolean).length > 0) out.instructions = instructions.filter(Boolean).join('\n')
+  if (Number.isFinite(Number(chat?.max_tokens))) out.max_output_tokens = Number(chat.max_tokens)
+  if (Number.isFinite(Number(chat?.temperature))) out.temperature = Number(chat.temperature)
+  if (Number.isFinite(Number(chat?.top_p))) out.top_p = Number(chat.top_p)
+  if (typeof chat?.reasoning_effort === 'string') out.reasoning = { effort: chat.reasoning_effort }
+  const tools = chatToolsFromResponses(chat?.tools)
+  if (tools.length > 0) {
+    out.tools = tools.map(tool => ({
+      type: 'function',
+      name: tool.function.name,
+      ...(tool.function.description ? { description: tool.function.description } : {}),
+      ...(tool.function.parameters ? { parameters: tool.function.parameters } : {}),
+    }))
+  }
+  if (chat?.tool_choice !== undefined) {
+    if (typeof chat.tool_choice === 'string') out.tool_choice = chat.tool_choice
+    else if (isObject(chat.tool_choice?.function) && typeof chat.tool_choice.function.name === 'string') {
+      out.tool_choice = { type: 'function', name: chat.tool_choice.function.name }
+    }
+  }
+  return out
+}
+
+/** OpenAI Responses 完整响应 -> Chat Completions 响应。 */
+export function responsesToChatCompletion(response, { model } = {}) {
+  const output = Array.isArray(response?.output) ? response.output : []
+  let text = ''
+  let reasoning = ''
+  const toolCalls = []
+  for (const item of output) {
+    if (item?.type === 'message') {
+      for (const part of Array.isArray(item.content) ? item.content : []) {
+        if (part?.type === 'output_text') text += asString(part.text)
+      }
+    } else if (item?.type === 'reasoning') {
+      for (const part of Array.isArray(item.summary) ? item.summary : []) {
+        if (part?.type === 'summary_text') reasoning += asString(part.text)
+      }
+    } else if (item?.type === 'function_call') {
+      toolCalls.push({
+        id: asString(item.call_id) || asString(item.id),
+        type: 'function',
+        function: { name: asString(item.name), arguments: asString(item.arguments) || '{}' },
+      })
+    }
+  }
+  const finish = response?.status === 'incomplete' ? 'length' : toolCalls.length > 0 ? 'tool_calls' : 'stop'
+  return {
+    id: `chatcmpl-${randomUUID().slice(0, 12)}`,
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model: model || response?.model || '',
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: text === '' && toolCalls.length > 0 ? null : text,
+        ...(reasoning !== '' ? { reasoning_content: reasoning } : {}),
+        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      },
+      finish_reason: finish,
+    }],
+    usage: {
+      prompt_tokens: Number(response?.usage?.input_tokens || 0),
+      completion_tokens: Number(response?.usage?.output_tokens || 0),
+      total_tokens: Number(response?.usage?.total_tokens || 0),
+    },
+  }
+}
+
 function anthropicSystemText(system) {
   if (typeof system === 'string') return system
   if (Array.isArray(system)) return system.map(b => typeof b?.text === 'string' ? b.text : '').join('\n')
@@ -358,6 +475,168 @@ export function chatToAnthropic(chat, { model } = {}) {
     stop_sequence: null,
     usage: usageToAnthropic(chat?.usage),
   }
+}
+
+function chatImageToAnthropic(part) {
+  const url = typeof part?.image_url === 'string' ? part.image_url : asString(part?.image_url?.url)
+  if (!url) return null
+  const data = /^data:([^;]+);base64,(.+)$/i.exec(url)
+  if (data) return { type: 'image', source: { type: 'base64', media_type: data[1], data: data[2] } }
+  return { type: 'image', source: { type: 'url', url } }
+}
+
+/** Chat Completions 请求 -> Anthropic Messages 请求（用于 OpenCode messages 出站）。 */
+export function chatRequestToAnthropic(chat) {
+  const system = []
+  const messages = []
+  for (const message of Array.isArray(chat?.messages) ? chat.messages : []) {
+    if (!isObject(message)) continue
+    if (message.role === 'system') {
+      system.push(textFromContent(message.content))
+      continue
+    }
+    if (message.role === 'tool') {
+      const block = {
+        type: 'tool_result',
+        tool_use_id: asString(message.tool_call_id),
+        content: typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? ''),
+      }
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && Array.isArray(last.content) && last.content.every(b => b.type === 'tool_result')) {
+        last.content.push(block)
+      } else {
+        messages.push({ role: 'user', content: [block] })
+      }
+      continue
+    }
+    const blocks = []
+    if (typeof message.content === 'string') {
+      if (message.content !== '') blocks.push({ type: 'text', text: message.content })
+    } else if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (typeof part === 'string') blocks.push({ type: 'text', text: part })
+        else if (part?.type === 'text') blocks.push({ type: 'text', text: asString(part.text) })
+        else if (part?.type === 'image_url') {
+          const image = chatImageToAnthropic(part)
+          if (image) blocks.push(image)
+        }
+      }
+    }
+    if (message.role === 'assistant') {
+      for (const call of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+        blocks.push({
+          type: 'tool_use',
+          id: asString(call.id),
+          name: asString(call.function?.name),
+          input: parseArguments(call.function?.arguments),
+        })
+      }
+    }
+    if (blocks.length > 0) messages.push({ role: message.role === 'assistant' ? 'assistant' : 'user', content: blocks })
+  }
+  const out = {
+    model: chat?.model,
+    max_tokens: Number(chat?.max_tokens) || 4096,
+    messages,
+    stream: chat?.stream === true,
+  }
+  if (system.filter(Boolean).length > 0) out.system = system.filter(Boolean).join('\n')
+  if (Number.isFinite(Number(chat?.temperature))) out.temperature = Number(chat.temperature)
+  if (Number.isFinite(Number(chat?.top_p))) out.top_p = Number(chat.top_p)
+  if (Array.isArray(chat?.stop)) out.stop_sequences = chat.stop
+  if (Array.isArray(chat?.tools)) {
+    const tools = chat.tools.filter(t => isObject(t?.function) && typeof t.function.name === 'string').map(t => ({
+      name: t.function.name,
+      ...(typeof t.function.description === 'string' ? { description: t.function.description } : {}),
+      ...(isObject(t.function.parameters) ? { input_schema: t.function.parameters } : {}),
+    }))
+    if (tools.length > 0) out.tools = tools
+  }
+  if (chat?.tool_choice !== undefined) {
+    if (chat.tool_choice === 'auto' || chat.tool_choice === 'none') out.tool_choice = { type: chat.tool_choice }
+    else if (chat.tool_choice === 'required') out.tool_choice = { type: 'any' }
+    else if (isObject(chat.tool_choice?.function) && typeof chat.tool_choice.function.name === 'string') {
+      out.tool_choice = { type: 'tool', name: chat.tool_choice.function.name }
+    }
+  }
+  return out
+}
+
+/** Anthropic Messages 完整响应 -> Chat Completions 响应。 */
+export function anthropicToChatCompletion(message, { model } = {}) {
+  let text = ''
+  let reasoning = ''
+  const toolCalls = []
+  for (const block of Array.isArray(message?.content) ? message.content : []) {
+    if (block?.type === 'text') text += asString(block.text)
+    else if (block?.type === 'thinking') reasoning += asString(block.thinking)
+    else if (block?.type === 'tool_use') {
+      toolCalls.push({
+        id: asString(block.id),
+        type: 'function',
+        function: { name: asString(block.name), arguments: JSON.stringify(block.input ?? {}) },
+      })
+    }
+  }
+  const finish = message?.stop_reason === 'max_tokens' ? 'length'
+    : message?.stop_reason === 'tool_use' || toolCalls.length > 0 ? 'tool_calls' : 'stop'
+  return {
+    id: `chatcmpl-${randomUUID().slice(0, 12)}`,
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model: model || message?.model || '',
+    choices: [{
+      index: 0,
+      message: {
+        role: 'assistant',
+        content: text === '' && toolCalls.length > 0 ? null : text,
+        ...(reasoning !== '' ? { reasoning_content: reasoning } : {}),
+        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+      },
+      finish_reason: finish,
+    }],
+    usage: {
+      prompt_tokens: Number(message?.usage?.input_tokens || 0),
+      completion_tokens: Number(message?.usage?.output_tokens || 0),
+      total_tokens: Number(message?.usage?.input_tokens || 0) + Number(message?.usage?.output_tokens || 0),
+    },
+  }
+}
+
+/** 把完整 Chat 响应写成 Chat SSE（当上游只提供非流式协议时使用）。 */
+export function writeChatAsSSE(res, chat, headers = {}) {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+    ...headers,
+  })
+  const choice = chat?.choices?.[0] ?? {}
+  const message = choice.message ?? {}
+  const delta = {}
+  if (typeof message.content === 'string' && message.content !== '') delta.content = message.content
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content !== '') {
+    delta.reasoning_content = message.reasoning_content
+  }
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+    delta.tool_calls = message.tool_calls.map((call, index) => ({
+      index,
+      id: call.id,
+      type: 'function',
+      function: { name: call.function?.name, arguments: call.function?.arguments || '' },
+    }))
+  }
+  res.write(`data: ${JSON.stringify({
+    id: chat?.id, object: 'chat.completion.chunk', created: chat?.created,
+    model: chat?.model, choices: [{ index: 0, delta, finish_reason: null }],
+  })}\n\n`)
+  res.write(`data: ${JSON.stringify({
+    id: chat?.id, object: 'chat.completion.chunk', created: chat?.created,
+    model: chat?.model, choices: [{ index: 0, delta: {}, finish_reason: choice.finish_reason || 'stop' }],
+    ...(chat?.usage ? { usage: chat.usage } : {}),
+  })}\n\n`)
+  res.write('data: [DONE]\n\n')
+  res.end()
 }
 
 const CHARS_PER_TOKEN = 4

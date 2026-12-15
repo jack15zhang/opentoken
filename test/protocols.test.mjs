@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  anthropicToChatCompletion,
   anthropicRequestToChat,
+  chatRequestToAnthropic,
+  chatRequestToResponses,
   chatToAnthropic,
   chatToResponses,
   countTokens,
   createChatSSEReader,
+  responsesToChatCompletion,
   responsesRequestToChat,
 } from '../src/protocols.js'
 
@@ -127,4 +131,76 @@ test('count_tokens uses the upstream character heuristic and SSE reader handles 
   reader.end()
   assert.equal(out[0].choices[0].delta.content, 'hi')
   assert.equal(out[1], '[DONE]')
+})
+
+test('Chat request converts outbound to Responses and back with tools', () => {
+  const request = chatRequestToResponses({
+    model: 'oc-responses-free',
+    max_tokens: 128,
+    messages: [
+      { role: 'system', content: 'be brief' },
+      { role: 'user', content: 'weather?' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'weather', arguments: '{"city":"Paris"}' } }] },
+      { role: 'tool', tool_call_id: 'call_1', content: '20C' },
+    ],
+    tools: [{ type: 'function', function: { name: 'weather', parameters: { type: 'object' } } }],
+    tool_choice: { type: 'function', function: { name: 'weather' } },
+  })
+  assert.equal(request.instructions, 'be brief')
+  assert.equal(request.max_output_tokens, 128)
+  assert.equal(request.input[0].role, 'user')
+  assert.equal(request.input[1].type, 'function_call')
+  assert.equal(request.input[2].type, 'function_call_output')
+  assert.equal(request.tools[0].name, 'weather')
+  assert.deepEqual(request.tool_choice, { type: 'function', name: 'weather' })
+
+  const chat = responsesToChatCompletion({
+    status: 'completed',
+    output: [
+      { type: 'message', content: [{ type: 'output_text', text: 'sunny' }] },
+      { type: 'function_call', call_id: 'call_2', name: 'weather', arguments: '{"city":"Rome"}' },
+    ],
+    usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+  }, { model: 'gateway-id' })
+  assert.equal(chat.choices[0].message.content, 'sunny')
+  assert.equal(chat.choices[0].message.tool_calls[0].function.arguments, '{"city":"Rome"}')
+  assert.equal(chat.choices[0].finish_reason, 'tool_calls')
+  assert.equal(chat.usage.total_tokens, 15)
+})
+
+test('Chat request converts outbound to Anthropic and back with tools', () => {
+  const request = chatRequestToAnthropic({
+    model: 'oc-messages-free',
+    max_tokens: 256,
+    messages: [
+      { role: 'system', content: 'be brief' },
+      { role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }] },
+      { role: 'assistant', content: 'calling', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'weather', arguments: '{"city":"Paris"}' } }] },
+      { role: 'tool', tool_call_id: 'call_1', content: '20C' },
+    ],
+    tools: [{ type: 'function', function: { name: 'weather', description: 'd', parameters: { type: 'object' } } }],
+    tool_choice: 'required',
+  })
+  assert.equal(request.system, 'be brief')
+  assert.equal(request.max_tokens, 256)
+  assert.equal(request.messages[0].content[1].type, 'image')
+  assert.equal(request.messages[1].content[1].type, 'tool_use')
+  assert.equal(request.messages[2].content[0].type, 'tool_result')
+  assert.equal(request.tools[0].input_schema.type, 'object')
+  assert.deepEqual(request.tool_choice, { type: 'any' })
+
+  const chat = anthropicToChatCompletion({
+    content: [
+      { type: 'thinking', thinking: 'think' },
+      { type: 'text', text: 'sunny' },
+      { type: 'tool_use', id: 'toolu_1', name: 'weather', input: { city: 'Rome' } },
+    ],
+    stop_reason: 'tool_use',
+    usage: { input_tokens: 10, output_tokens: 5 },
+  }, { model: 'gateway-id' })
+  assert.equal(chat.choices[0].message.reasoning_content, 'think')
+  assert.equal(chat.choices[0].message.content, 'sunny')
+  assert.deepEqual(JSON.parse(chat.choices[0].message.tool_calls[0].function.arguments), { city: 'Rome' })
+  assert.equal(chat.choices[0].finish_reason, 'tool_calls')
+  assert.equal(chat.usage.total_tokens, 15)
 })
