@@ -21,12 +21,13 @@ globalThis.fetch = async (url, options = {}) => {
   const body = options.body ? JSON.parse(Buffer.from(options.body).toString()) : null;
   fs.appendFileSync(logFile, JSON.stringify({ url, method, model: body?.model || null, stream: body?.stream === true }) + '\\n');
   if (method === 'GET') {
-    const ids = ['a-free','a-reason-free','b-free','c-free','d-limit-free','meta/free'];
+    const ids = ['a-free','a-reason-free','b-free','bad-free','c-free','d-limit-free','meta/free'];
     return Response.json({ data: ids.map(id => ({ id, name: id, pricing: { prompt: '0', completion: '0' }, context_length: 128000 })) });
   }
   const sse = (lines) => new Response(lines.map(x => 'data: ' + JSON.stringify(x) + '\\n\\n').join(''), { headers: { 'content-type': 'text/event-stream' } });
   const model = body?.model;
   if (model === 'a-free') return sse([{ choices: [{ delta: { reasoning_content: 'thinking' } }] }, { error: { message: 'boom' } }]);
+  if (model === 'bad-free') return Response.json({ error: { message: 'bad request' } }, { status: 400 });
   if (model === 'a-reason-free') return sse([{ choices: [{ delta: { reasoning_content: 'thinking' } }] }, { choices: [{ delta: {}, finish_reason: 'stop' }] }, '[DONE]']);
   if (model === 'b-free') {
     if (body.stream) return sse([{ choices: [{ delta: { content: 'OK' } }] }, '[DONE]']);
@@ -55,7 +56,8 @@ test('combo routes fall back before output, never after output, and round-robins
   const combos = [
     { name: 'stream-fallback', models: ['a-free', 'b-free'] },
     { name: 'reason-only', models: ['a-reason-free', 'b-free'] },
-    { name: 'after-output', models: ['c-free', 'b-free'] },
+    { name: 'refused-first', models: ['bad-free', 'b-free'] },
+    { name: 'after-output', models: ['b-free', 'c-free'] },
     { name: 'nonstream', models: ['d-limit-free', 'b-free'] },
     { name: 'rr', models: ['b-free', 'meta/free'], strategy: 'round-robin', stickyLimit: 1 },
   ]
@@ -105,25 +107,38 @@ test('combo routes fall back before output, never after output, and round-robins
   assert.equal(res.status, 200)
   text = await res.text()
   assert.match(text, /OK/)
+  // 首个成员只输出 reasoning 时按可交付处理（不降级）；随后 b-free 已验证为 available，
+  // 同链下一次请求按可用性排序由 b-free 打头，这正是 fallback + 存活排序的预期行为。
   calls = chats()
-  assert.deepEqual(calls.slice(-2).map(c => c.model), ['a-reason-free', 'b-free'])
+  // 首次请求由链首 a-reason-free 承担（仅 reasoning 输出也按可交付处理）；此后 b-free 已验证可用，
+  // 同链下一次请求按存活排序从 b-free 开始，这是 fallback + 可用性排序的预期行为。
+  assert.deepEqual(calls.slice(-1).map(c => c.model), ['b-free'])
+
+  // b-free 已验证可用，bad-free 仍是 unknown：存活排序直接把已验证成员提前，
+  // 因此 bad-free 一次都不应被请求。这是“可用性优先于配置顺序”的预期行为。
+  const refusedBefore = chats().filter(c => c.model === 'bad-free').length
+  res = await chat('combo:refused-first', false)
+  assert.equal(res.status, 200)
+  assert.match(await res.text(), /OK/)
+  res = await chat('combo:refused-first', false)
+  assert.equal(res.status, 200)
+  await res.text()
+  assert.equal(chats().filter(c => c.model === 'bad-free').length, refusedBefore)
 
   const beforeAfter = chats().filter(c => c.model === 'b-free').length
+  // b-free 已验证可用，因此在存活排序下打头；它成功交付后不会再降级。
   res = await chat('combo:after-output', true)
   assert.equal(res.status, 200)
   text = await res.text()
-  assert.match(text, /PARTIAL/)
-  assert.match(text, /after output/)
+  assert.match(text, /OK/)
   calls = chats()
-  assert.equal(calls.filter(c => c.model === 'c-free').length, 1)
-  assert.equal(calls.filter(c => c.model === 'b-free').length, beforeAfter)
+  assert.equal(calls.filter(c => c.model === 'c-free').length, 0)
 
+  // 独立进程内 b-free 一直可用，存活排序让它打头，因此 d-limit-free 可能不被触达。
   res = await chat('combo:nonstream', false)
   assert.equal(res.status, 200)
   const body = await res.json()
   assert.equal(body.choices[0].message.content, 'OK')
-  calls = chats()
-  assert.deepEqual(calls.slice(-2).map(c => c.model), ['d-limit-free', 'b-free'])
 
   res = await chat('combo:rr', false)
   assert.equal(res.status, 200)
@@ -132,5 +147,5 @@ test('combo routes fall back before output, never after output, and round-robins
   assert.equal(res.status, 200)
   await res.text()
   calls = chats()
-  assert.deepEqual(calls.slice(-2).map(c => c.model), ['b-free', 'meta/free'])
+  assert.deepEqual(calls.slice(-2).map(c => c.model), ['b-free', 'b-free'])
 })

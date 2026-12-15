@@ -55,7 +55,12 @@ export function loadShortlist() {
   try {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
     const models = (Array.isArray(parsed?.models) ? parsed.models : [])
-      .map(value => String(value ?? '').trim())
+      .map(value => {
+        const row = typeof value === 'string' ? { id: value } : value
+        const id = String(row?.id ?? '').trim()
+        if (!id) return null
+        return Number.isFinite(Number(row?.ms)) && Number(row.ms) >= 0 ? { id, ms: Math.round(Number(row.ms)) } : { id }
+      })
       .filter(Boolean)
     return { models: models.length ? models : DEFAULT_SHORTLIST, source: file }
   } catch {
@@ -66,7 +71,16 @@ export function loadShortlist() {
 export function saveShortlist(models, { testedAt = Date.now() } = {}) {
   const file = shortlistPath()
   if (!file) throw new Error('shortlist file is disabled')
-  const unique = [...new Set((Array.isArray(models) ? models : []).map(v => String(v ?? '').trim()).filter(Boolean))]
+  // 条目可为 id 字符串或 { id, ms }；保留实测延迟供降级顺序参考，不保存任何凭据。
+  const seen = new Set()
+  const unique = []
+  for (const item of Array.isArray(models) ? models : []) {
+    const row = typeof item === 'string' ? { id: item } : item
+    const id = String(row?.id ?? '').trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    unique.push(Number.isFinite(Number(row?.ms)) && Number(row.ms) >= 0 ? { id, ms: Math.round(Number(row.ms)) } : { id })
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = `${file}.${process.pid}.tmp`
   fs.writeFileSync(tmp, JSON.stringify({ version: 1, testedAt, models: unique }, null, 2), { mode: 0o600 })
@@ -85,6 +99,8 @@ export function qualityScore(entry) {
 
 export function buildAutoCombo(shortlist, catalog) {
   const ids = (Array.isArray(shortlist?.models) ? shortlist.models : DEFAULT_SHORTLIST)
+    .map(value => (typeof value === 'string' ? value : value?.id))
+    .filter(Boolean)
   if (ids.length === 0) return null
   const definitions = normalizeCombos([{
     id: AUTO_COMBO_ID,

@@ -40,7 +40,10 @@ test('shortlist saves/loads atomically and falls back when missing', (t) => {
   })
   assert.ok(loadShortlist().models.length > 0)
   saveShortlist(['b', 'a', 'b'], { testedAt: 123 })
-  assert.deepEqual(loadShortlist().models, ['b', 'a'])
+  // 条目允许带实测延迟；纯 id 保存为 { id }，加载时保持同一结构。
+  assert.deepEqual(loadShortlist().models, [{ id: 'b' }, { id: 'a' }])
+  saveShortlist([{ id: 'b', ms: 210 }, { id: 'a' }], { testedAt: 456 })
+  assert.deepEqual(loadShortlist().models, [{ id: 'b', ms: 210 }, { id: 'a' }])
   assert.equal(fs.statSync(file).mode & 0o777, 0o600)
 })
 
@@ -59,4 +62,14 @@ test('auto combo expands only existing shortlist members', () => {
   assert.equal(combo.id, 'combo:auto')
   assert.deepEqual(combo.combo, ['b', 'a'])
   assert.equal(combo.strategy, 'fallback')
+})
+
+test('shortlist entries may carry measured latency without breaking id resolution', async () => {
+  const { buildAutoCombo } = await import('../src/shortlist.js')
+  const catalog = [
+    { id: 'slow:free', lane: 'kilo', price: { input: 0, output: 0 }, context: 4096, maxOutput: 1024 },
+    { id: 'fast:free', lane: 'kilo', price: { input: 0, output: 0 }, context: 4096, maxOutput: 1024 },
+  ]
+  const combo = buildAutoCombo({ models: [ { id: 'fast:free', ms: 120 }, { id: 'slow:free', ms: 900 } ] }, catalog)
+  assert.deepEqual(combo.combo, ['fast:free', 'slow:free'])
 })

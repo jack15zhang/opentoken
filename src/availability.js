@@ -4,6 +4,8 @@ const TTL_MS = 15 * 60_000
 const LIMIT = 2048
 const FALLBACK_RETRY_MS = 60_000
 const MAX_RETRY_MS = 24 * 60 * 60_000
+// 推广额度墙不是限流，重试短窗口没有意义；默认一天后再看。
+const QUOTA_MS = 24 * 60 * 60_000
 
 function retryAt(header, at) {
   const value = String(header ?? '').trim()
@@ -15,11 +17,16 @@ export function classify(status, payload) {
   const err = payload?.error ?? payload
   const codes = [err?.code, err?.type].map(x => String(x ?? ''))
   const text = String(err?.message ?? '')
+  // Kilo/OpenCode 的推广额度墙：按模型计数已满，长时间不可再试，与 429 的短冷却分开。
+  if (codes.some(code => /^(PROMOTION_MODEL_LIMIT_REACHED|promotion_model_limit_reached|FreeUsageLimitExceeded)$/i.test(code))
+      || /promotion model limit (has been )?reached/i.test(text)) return 'quota-exhausted'
   if (status === 429 || codes.some(code => /^(FreeUsageLimitError|rate_limit)$/i.test(code))) return 'throttled'
   if (codes.some(code => /^FreeTierError$/i.test(code)) || /free tier can only be used from within/i.test(text)) return 'lane-locked'
   if (codes.some(code => /^RegionError$/i.test(code)) || (status === 403 && /not available in your (country|region)/i.test(text))) return 'region-blocked'
   if (status >= 500 || [401, 402, 403, 407, 408, 425].includes(status)) return 'unknown'
-  if (status === 404 || ([400, 422].includes(status) && /\b(model\b.*\b(unavailable|not supported|not found)|no such model|unknown model|invalid model)\b/i.test(text))) return 'unavailable'
+  // 400 基本是请求形状/模型能力不匹配；422 也能是参数问题，故仅当报错文本指向模型本身时才判不可用。
+  const modelUnavailable = /\b(model\b.*\b(unavailable|not supported|not found|does not exist)|no such model|unknown model|invalid model|model_not_found)\b/i.test(text)
+  if (status === 404 || status === 400 || (status === 422 && modelUnavailable)) return 'unavailable'
   if (status >= 200 && status < 300 && !payload?.error && payload?.choices?.some(c => c?.message?.content || c?.message?.tool_calls?.length)) return 'available'
   return 'unknown'
 }
@@ -31,7 +38,13 @@ export function createAvailability({ now = Date.now, ttlMs = TTL_MS, onChange } 
     if (state === 'unknown' || (rows.get(id)?.startedAt ?? -Infinity) > startedAt) return
     const at = now()
     rows.delete(id)
-    rows.set(id, { state, startedAt, at, ...(state === 'throttled' ? { retryAt: retryAt(retryAfter, at) } : {}) })
+    // quota-exhausted 的窗口远长于普通 429：默认一天，上游给了更长的 Retry-After 则取较大值。
+    const retry = state === 'throttled'
+      ? retryAt(retryAfter, at)
+      : state === 'quota-exhausted'
+        ? at + Math.max(QUOTA_MS, retryAt(retryAfter, at) - at)
+        : undefined
+    rows.set(id, { state, startedAt, at, ...(retry !== undefined ? { retryAt: retry } : {}) })
     if (rows.size > LIMIT) rows.delete(rows.keys().next().value)
     notify()
   }
@@ -44,12 +57,13 @@ export function createAvailability({ now = Date.now, ttlMs = TTL_MS, onChange } 
   function picker(items, { exposeRegion = false } = {}) {
     const refusedAll = items.length > 0 && items.every(m => {
       const state = get(m.id).state
-      return state === 'unavailable' || state === 'lane-locked'
+      return state === 'unavailable' || state === 'lane-locked' || state === 'quota-exhausted'
     })
     return items.filter(m => {
       if (m.lane === 'combo') return true
       const state = get(m.id).state
-      return (state !== 'unavailable' && state !== 'lane-locked' || refusedAll) && (state !== 'region-blocked' || exposeRegion)
+      const refused = state === 'unavailable' || state === 'lane-locked' || state === 'quota-exhausted'
+      return (!refused || refusedAll) && (state !== 'region-blocked' || exposeRegion)
     })
   }
   function snapshot() {
@@ -72,7 +86,9 @@ export function createAvailability({ now = Date.now, ttlMs = TTL_MS, onChange } 
 
 // Observe the same SSE bytes sent to the client; errors take precedence over deltas.
 export function createStreamVerdict() {
-  let line = '', discard = false, content = false, error = false, order = 'none'
+  // pending：上游已发出普通 delta、但还没产出可交付正文；遇到正常结束帧即视为已交付，
+  // 否则（中途报错/断流）仍可安全换下一个成员。
+  let line = '', discard = false, content = false, reasoning = false, error = false, order = 'none'
   const decoder = new TextDecoder()
   function parse() {
     if (discard || !line.startsWith('data:')) return
@@ -86,6 +102,7 @@ export function createStreamVerdict() {
         content = true
         if (order === 'none') order = 'content'
       }
+      if (d.choices?.some(c => c?.delta?.reasoning_content)) reasoning = true
     } catch {}
   }
   function feed(text) {
@@ -102,6 +119,11 @@ export function createStreamVerdict() {
     write(chunk) { feed(decoder.decode(chunk, { stream: true })) },
     outputStarted() { return order === 'content' },
     errored() { return error },
-    finish() { feed(decoder.decode()); parse(); return content && !error ? 'available' : 'unknown' },
+    finish() {
+      feed(decoder.decode()); parse()
+      if (error) return 'unknown'
+      return content || reasoning ? 'available' : 'unknown'
+    },
+    claimed() { return content || reasoning },
   }
 }

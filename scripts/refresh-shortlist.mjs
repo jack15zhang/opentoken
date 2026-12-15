@@ -115,10 +115,9 @@ async function testLane(lane, models) {
     }
     const result = await testModel(model)
     results.push(result)
-    if (lane === 'opencode' && result.status === 429 &&
-        ['FreeUsageLimitError', 'lane_cooldown', 'rate_limit_error'].includes(result.error)) {
-      laneBlocked = true
-    }
+    // OpenCode 的免费额度按出口 IP 共享：任一模型 429 即说明整条车道已限额，停止剩余请求。
+    if (lane === 'opencode' && result.status === 429) laneBlocked = true
+    // Kilo 的推广额度墙按模型计，遇到后仍需逐个探测其他模型。
   }
   return results
 }
@@ -127,8 +126,11 @@ const laneResults = await Promise.all([...byLane.entries()].map(([lane, models])
 const results = laneResults.flat()
 const successes = results.filter(r => r.ok).map(r => byId.get(r.id)).filter(Boolean)
 successes.sort((a, b) => qualityScore(a) - qualityScore(b))
-const shortlist = successes.slice(0, LIMIT).map(m => m.id)
+// 每个条目带实测总耗时，供网关在可用性相同时优先选更快的成员。
+const msById = new Map(results.filter(r => r.ok).map(r => [r.id, r.ms]))
+const shortlist = successes.slice(0, LIMIT).map(m => ({ id: m.id, ms: msById.get(m.id) }))
 const file = saveShortlist(shortlist, { testedAt: Date.now() })
+
 
 const outDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'test-results')
 fs.mkdirSync(outDir, { recursive: true })

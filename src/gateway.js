@@ -32,7 +32,7 @@ import { classify, createAvailability, createStreamVerdict } from './availabilit
 import { createLaneBreakers } from './breakers.js'
 import { buildComboCatalog, comboChain, normalizeCombos, pruneRotation } from './combos.js'
 import { compressToolMessages } from './compress.js'
-import { buildAutoCombo, loadShortlist } from './shortlist.js'
+import { buildAutoCombo, loadShortlist, qualityScore } from './shortlist.js'
 import {
   anthropicToChatCompletion,
   anthropicRequestToChat,
@@ -177,7 +177,15 @@ const toModelObject = (m) => ({
 })
 
 const LANE_ORDER = { openrouter: 0, opencode: 1, kilo: 2, combo: 3 }
-const STATE_ORDER = { available: 0, unknown: 1, throttled: 2, 'region-blocked': 3, unavailable: 4, 'lane-locked': 5 }
+const STATE_ORDER = {
+  available: 0,
+  unknown: 1,
+  throttled: 2,
+  'region-blocked': 3,
+  unavailable: 4,
+  'quota-exhausted': 5,
+  'lane-locked': 6,
+}
 
 function sortModels(items, sort) {
   const copy = [...items]
@@ -193,7 +201,53 @@ function sortModels(items, sort) {
       return left - right || String(a.name || a.id).localeCompare(String(b.name || b.id))
     })
   }
+  if (sort === 'recommended') {
+    // 默认视图：可用的先出、拒绝的沉底；同状态内按质量粗排（人工优先级 + 能力）。
+    return copy.sort((a, b) => {
+      const left = STATE_ORDER[availability.get(a.id).state] ?? STATE_ORDER.unknown
+      const right = STATE_ORDER[availability.get(b.id).state] ?? STATE_ORDER.unknown
+      if (left !== right) return left - right
+      return qualityScore(a) - qualityScore(b)
+    })
+  }
   return copy
+}
+
+/** 短名单里记录的实测延迟，供降级排序同状态内提速。 */
+function shortlistLatency() {
+  const latency = new Map()
+  for (const row of loadShortlist().models) {
+    const id = typeof row === 'string' ? row : row?.id
+    const ms = typeof row === 'object' && Number.isFinite(Number(row?.ms)) ? Number(row.ms) : null
+    if (id && ms !== null) latency.set(id, ms)
+  }
+  return latency
+}
+
+/**
+ * 降级链排序：已知可用的排前面、未知次之、冷却中的沉后；不存在/额度耗尽/车道锁直接剔除。
+ * 同状态内依次比较 `prefer`（显式优先）与实测延迟，最后才回落到 combo 配置顺序。
+ */
+function orderChainByLiveness(members, { manual = false, prefer, latency } = {}) {
+  const rank = { available: 0, unknown: 1, throttled: 2, 'region-blocked': 3, unavailable: 4, 'quota-exhausted': 5, 'lane-locked': 6 }
+  const refused = new Set(['unavailable', 'lane-locked', 'quota-exhausted'])
+  const live = members
+    .map((member, index) => ({ member, index, state: availability.get(member.id).state }))
+    .filter(row => manual || !refused.has(row.state))
+  if (manual) return live.map(row => row.member)
+  live.sort((left, right) => {
+    const byState = (rank[left.state] ?? 1) - (rank[right.state] ?? 1)
+    if (byState !== 0) return byState
+    const leftPreferred = prefer && prefer.has(left.member.id) ? 0 : 1
+    const rightPreferred = prefer && prefer.has(right.member.id) ? 0 : 1
+    if (leftPreferred !== rightPreferred) return leftPreferred - rightPreferred
+    // 同状态内用实测延迟排序，没测过的排在后面，避免慢成员抢占。
+    const leftMs = latency?.get(left.member.id) ?? Number.POSITIVE_INFINITY
+    const rightMs = latency?.get(right.member.id) ?? Number.POSITIVE_INFINITY
+    if (leftMs !== rightMs) return leftMs - rightMs
+    return left.index - right.index
+  })
+  return live.map(row => row.member)
 }
 
 function combosFilePath() {
@@ -291,16 +345,23 @@ function decodeUpstreamBody(wire, text, model) {
 
 function noteOutcome(entry, model, state, startedAt, retryAfter, payload) {
   availability.record(model, state, startedAt, retryAfter)
-  if (entry.lane !== 'opencode') return
   const message = payload?.error?.message ?? payload?.message ?? ''
-  if (state === 'throttled') breakers.trip('opencode', { retryAfter, message })
-  else if (state === 'lane-locked') breakers.lock('opencode', { message })
-  else if (state === 'available') breakers.clear('opencode')
+  if (state === 'available') {
+    breakers.clear(entry.lane)
+    return
+  }
+  // 只有 OpenCode 的锁由整个出口共享；Kilo 的推广额度墙也按车道记，但表现为 quota 冷却。
+  if (state === 'lane-locked') breakers.lock(entry.lane, { message })
+  else if (state === 'throttled' || (entry.lane === 'kilo' && state === 'quota-exhausted')) {
+    breakers.trip(entry.lane, { retryAfter, message })
+  }
 }
 
 function laneGate(entry, manual) {
-  if (entry.lane !== 'opencode' || manual) return null
-  const state = breakers.get('opencode')
+  if (manual) return null
+  // 只有按出口共享额度的车道才需要车道级断路器；OpenRouter 的 429 只让单个模型冷却。
+  if (entry.lane !== 'opencode' && entry.lane !== 'kilo') return null
+  const state = breakers.get(entry.lane)
   if (state.state === 'quota') {
     const seconds = Math.max(1, Math.ceil((state.retryAt - Date.now()) / 1000))
     return {
@@ -326,13 +387,20 @@ function laneGate(entry, manual) {
 function modelGate(model, manual) {
   if (manual) return null
   const verdict = availability.get(model)
-  if (verdict.state === 'throttled') {
+  if (verdict.state === 'throttled' || verdict.state === 'quota-exhausted') {
+    const quota = verdict.state === 'quota-exhausted'
     const seconds = Math.max(1, Math.ceil((verdict.retryAt - Date.now()) / 1000))
     return {
       status: 429,
       headers: { 'retry-after': String(seconds) },
       body: JSON.stringify({
-        error: { message: 'Model is cooling down after an upstream rate limit', type: 'rate_limit_error', code: 'model_cooldown' },
+        error: {
+          message: quota
+            ? 'Model free quota is exhausted upstream'
+            : 'Model is cooling down after an upstream rate limit',
+          type: 'rate_limit_error',
+          code: quota ? 'model_quota_exhausted' : 'model_cooldown',
+        },
       }),
     }
   }
@@ -360,7 +428,7 @@ function sendAttemptError(res, last) {
  * 一旦已向客户端提交输出，后续失败只能按普通流错误结束，绝不重放已输出正文。
  */
 async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
-  const chain = comboChain(entry, catalog)
+  const chain = orderChainByLiveness(comboChain(entry, catalog, { peek: true }), { manual, latency: shortlistLatency() })
   if (chain.length === 0) {
     return json(res, 503, {
       error: { message: `组合 ${entry.id} 当前没有可用成员`, type: 'configuration_error', code: 'combo_empty' },
@@ -489,8 +557,10 @@ async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
               await reader.cancel().catch(() => {})
               break
             }
-          } else if (!res.write(value)) {
-            await once(res, 'drain')
+          } else {
+            // 正文已开始后仍要留意错误帧，供出站校验使用。
+            if (verdict.errored()) streamError = true
+            if (!res.write(value)) await once(res, 'drain')
           }
         }
       } catch (err) {
@@ -518,6 +588,19 @@ async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
 
       const state = verdict.finish()
       noteOutcome(candidate, candidate.id, state, startedAt, retryAfter)
+      // 纯推理型上游只发 reasoning_content，没有正文增量时按判定结果整体转发，而不是误判为空。
+      if (state === 'available') {
+        res.writeHead(response.status, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-store',
+          connection: 'keep-alive',
+          ...(retryAfter ? { 'retry-after': retryAfter } : {}),
+        })
+        for (const chunk of buffered.splice(0)) res.write(chunk)
+        res.end()
+        availability.record(entry.id, 'available', startedAt)
+        return
+      }
       last = {
         status: 502,
         body: JSON.stringify({
@@ -766,7 +849,12 @@ const server = http.createServer(async (req, res) => {
       const items = (all ? full : full.filter(m => m.free || m.lane === 'combo'))
         .filter(m => !ALLOW.length || ALLOW.includes(m.id))
       const visible = sortModels(all ? items : availability.picker(items, { exposeRegion }), sort)
-      return json(res, 200, { object: 'list', data: visible.map(toModelObject) })
+      // trajectory 暴露每个组合当前会按什么顺序降级，便于排查“为什么先打这个模型”。
+      const trajectory = Object.fromEntries(
+        items.filter(m => m.lane === 'combo' && Array.isArray(m.combo))
+          .map(combo => [combo.id, orderChainByLiveness(comboChain(combo, full, { peek: true }), { latency: shortlistLatency() }).map(m => m.id)]),
+      )
+      return json(res, 200, { object: 'list', data: visible.map(toModelObject), trajectory })
     }
 
     if (route === 'POST /v1/responses') {
@@ -858,10 +946,12 @@ const server = http.createServer(async (req, res) => {
         try { parsed = JSON.parse(text) } catch {}
         if (!response.ok) {
           noteOutcome(entry, model, classify(response.status, parsed), startedAt, retryAfter, parsed)
+          // 透传上游错误码，客户端才能区分“车道额度墙”和“单模型冷却”。
           return json(res, response.status, {
             error: {
               message: parsed?.error?.message || parsed?.message || text.slice(0, 500) || `upstream HTTP ${response.status}`,
               type: 'upstream_error',
+              code: parsed?.error?.code || parsed?.error?.type,
             },
           }, retryAfter ? { 'retry-after': retryAfter } : {})
         }
