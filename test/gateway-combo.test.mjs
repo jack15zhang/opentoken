@@ -21,8 +21,14 @@ globalThis.fetch = async (url, options = {}) => {
   const body = options.body ? JSON.parse(Buffer.from(options.body).toString()) : null;
   fs.appendFileSync(logFile, JSON.stringify({ url, method, model: body?.model || null, stream: body?.stream === true }) + '\\n');
   if (method === 'GET') {
+    // small-free 更快（短名单 ms 更低），big-free 参数更强（更大上下文/输出）；用于验证参数优先于延迟。
     const ids = ['a-free','a-reason-free','b-free','bad-free','c-free','d-limit-free','meta/free'];
-    return Response.json({ data: ids.map(id => ({ id, name: id, pricing: { prompt: '0', completion: '0' }, context_length: 128000 })) });
+    const data = ids.map(id => ({ id, name: id, pricing: { prompt: '0', completion: '0' }, context_length: 128000 }));
+    data.push(
+      { id: 'small-free', name: 'small-free', pricing: { prompt: '0', completion: '0' }, context_length: 8000, top_provider: { max_completion_tokens: 1024 } },
+      { id: 'big-free', name: 'big-free', pricing: { prompt: '0', completion: '0' }, context_length: 512000, top_provider: { max_completion_tokens: 32768 } },
+    );
+    return Response.json({ data });
   }
   const sse = (lines) => new Response(lines.map(x => 'data: ' + JSON.stringify(x) + '\\n\\n').join(''), { headers: { 'content-type': 'text/event-stream' } });
   const model = body?.model;
@@ -36,6 +42,7 @@ globalThis.fetch = async (url, options = {}) => {
   if (model === 'c-free') return sse([{ choices: [{ delta: { content: 'PARTIAL' } }] }, { error: { message: 'after output' } }]);
   if (model === 'd-limit-free') return Response.json({ error: { type: 'FreeUsageLimitError', message: 'limit' } }, { status: 429, headers: { 'retry-after': '5' } });
   if (model === 'meta/free') return Response.json({ choices: [{ message: { content: 'META' } }] });
+  if (model === 'small-free' || model === 'big-free') return Response.json({ choices: [{ message: { content: 'OK' } }] });
   return Response.json({ error: { message: 'unexpected model' } }, { status: 500 });
 };`
 
@@ -50,6 +57,12 @@ async function freePort() {
 test('combo routes fall back before output, never after output, and round-robins with stickiness', { timeout: 20_000 }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'open-token-combo-'))
   const attemptsFile = path.join(tmp, 'attempts.jsonl')
+  // small-free 实测更快、big-free 参数更强：延迟键必须让位于参数比较。
+  const shortlistFile = path.join(tmp, 'shortlist.json')
+  fs.writeFileSync(shortlistFile, JSON.stringify({
+    version: 1,
+    models: [{ id: 'small-free', ms: 50 }, { id: 'big-free', ms: 900 }],
+  }))
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
   const port = await freePort()
   const base = `http://127.0.0.1:${port}/v1`
@@ -60,6 +73,7 @@ test('combo routes fall back before output, never after output, and round-robins
     { name: 'after-output', models: ['b-free', 'c-free'] },
     { name: 'nonstream', models: ['d-limit-free', 'b-free'] },
     { name: 'rr', models: ['b-free', 'meta/free'], strategy: 'round-robin', stickyLimit: 1 },
+    { name: 'param-first', models: ['small-free', 'big-free'] },
   ]
   const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mockUpstream), 'src/gateway.js'], {
     cwd: root,
@@ -67,7 +81,7 @@ test('combo routes fall back before output, never after output, and round-robins
       ...runEnv,
       HOST: '127.0.0.1', PORT: String(port), MODELS: '',
       OPENROUTER_API_KEY: 'test-fixture', OPEN_TOKEN_LANES: 'openrouter',
-      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: '', OPEN_TOKEN_COMBOS: JSON.stringify(combos),
+      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: shortlistFile, OPEN_TOKEN_COMBOS: JSON.stringify(combos),
       MOCK_ATTEMPTS_FILE: attemptsFile,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
@@ -148,4 +162,11 @@ test('combo routes fall back before output, never after output, and round-robins
   await res.text()
   calls = chats()
   assert.deepEqual(calls.slice(-2).map(c => c.model), ['b-free', 'b-free'])
+
+  // 参数优先于延迟：big-free 上下文/输出更强，即使 shortlist 记录它更慢也应先试。
+  res = await chat('combo:param-first', false)
+  assert.equal(res.status, 200)
+  await res.text()
+  assert.equal(chats().filter(c => c.model === 'big-free').length, 1)
+  assert.equal(chats().filter(c => c.model === 'small-free').length, 0)
 })
