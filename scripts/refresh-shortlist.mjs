@@ -39,18 +39,26 @@ function postChat(body, timeoutMs) {
     }, (res) => {
       const chunks = []
       res.on('data', chunk => chunks.push(chunk))
-      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }))
+      res.on('end', () => {
+        clearTimeout(timer)
+        resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') })
+      })
     })
+    const timer = setTimeout(() => req.destroy(new Error('timeout')), timeoutMs)
     req.setTimeout(timeoutMs, () => req.destroy(new Error('timeout')))
-    req.on('error', reject)
+    req.on('error', (err) => {
+      clearTimeout(timer)
+      reject(err)
+    })
     req.end(data)
   })
 }
 
-const catalog = (await (await fetch(`${BASE}/models?all=1`, { signal: AbortSignal.timeout(20_000) })).json()).data
+const catalog = (await (await fetch(`${BASE}/models`, { signal: AbortSignal.timeout(20_000) })).json()).data
 const byId = new Map(catalog.map(m => [m.id, m]))
 const byLane = new Map()
 for (const model of catalog) {
+  if (model.lane === 'combo') continue
   if (!byLane.has(model.lane)) byLane.set(model.lane, [])
   byLane.get(model.lane).push(model)
 }
@@ -58,12 +66,23 @@ for (const model of catalog) {
 async function testModel(model) {
   const started = Date.now()
   try {
-    const response = await postChat({
+    const pending = postChat({
       model: model.id,
       messages: [{ role: 'user', content: 'ping' }],
       max_tokens: 8,
       stream: false,
     }, TIMEOUT_MS)
+    pending.catch(() => {})
+    const response = await Promise.race([
+      pending,
+      new Promise(resolve => setTimeout(() => resolve({ timeout: true }), TIMEOUT_MS + 500)),
+    ])
+    if (response.timeout) {
+      return {
+        id: model.id, lane: model.lane, status: null, ok: false,
+        ms: Date.now() - started, textLen: 0, reasoningLen: 0, error: 'timeout',
+      }
+    }
     const text = response.text
     let parsed
     try { parsed = JSON.parse(text) } catch {}
@@ -132,3 +151,4 @@ console.log(JSON.stringify({
   shortlistFile: file,
   report,
 }, null, 2))
+process.exit(0)
