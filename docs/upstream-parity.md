@@ -44,12 +44,13 @@
 - OpenCode `opencode/deepseek-v4.1-flash-free`：首次 429 `FreeUsageLimitError`；第二次被本地车道断路直接拒绝 `lane_cooldown`，未再打上游。此次出口没有取得免费额度，不能把该车道当作当前可调用。
 - OpenRouter 车道沿用此前已上线验证（Muse Ember 通过）；本次新增渠道不改变线上 8799 实例。
 - 部署后：`opentoken-gw` 重启为新版，8799 返回 40 个候选且带 `availability`；OpenClaw 插件 generation 4 已加载，`models list` 列出全部 40 个模型；通过 OpenClaw 调用 `open-token/kilo/kilo-auto/free` 返回 `OK`（上游路由 `reflection/beam-contributor`）；已部署 `/v1/responses` 200、`/v1/messages/count_tokens` 200。
+- 续部署 `6799a27` 后：当前目录 39 个免费候选（OpenRouter 16 / OpenCode 11 / Kilo 12，Kilo 上游少一个）；`/v1/models?sort=name` 与 `region=1` 正常；OpenClaw 通过 `open-token/kilo/upstage/solar-mini-4-5-free` 返回 `OK`；`npm run probe` 输出首包/总耗时与 tokens/sec；`kilo/kilo-auto/free` 当次自动路由超时，已改用其他 Kilo 免费模型复测。
 
 ### 仍未对齐
 
-- OpenCode 个别模型在上游 listing 中标注 responses/systemone 线协议；当前出站统一使用 Chat Completions 路径，尚未按模型把 Chat 请求转换到 Responses 出站，也未实现 systemone。
+- OpenCode `systemone` 线协议尚未实现；Responses / Messages 出站已按 listing 的 `recommended_api` 转换。
 - 组合策略 smart / usage / pace；纯思考 EOF/空停的同模型受限恢复；用户取消与流截断的更细粒度验收。
-- 地区受限模型分组、手动测速、完整排序、选型 UI 与逐项探测记录。
+- 完整选择器 UI、逐项探测记录；地区视图/排序/手动测速已有命令行与小范围接口。
 - 插件已改为 no-auth provider（公共免费车道不需要 OpenClaw 保存 Key），并已安装启用。
 
 ## 移植进度清单（2026-12-14）
@@ -69,6 +70,7 @@
 - [x] OpenCode `responses`/`messages` 出站协议、`/v1/models` 地区与排序视图、`probe` 延迟/吞吐指标、工具输出压缩；离线 29/29 通过。
 - [x] 隔离端口真实目录（40 候选）、Kilo Chat/Anthropic/Responses 联通；OpenCode 429 断路与本地拒绝验证。
 - [x] 提交 `0c61c09` 已推送到 GitHub `main`；8799 网关已重启为新版；OpenClaw 插件 generation 4 已安装并加载。
+- [x] 提交 `6799a27` 已推送；8799 已重启；当前 39 个候选、地区/排序视图、probe 指标与工具压缩已生效。
 
 ### 剩余工作（按依赖顺序）
 
