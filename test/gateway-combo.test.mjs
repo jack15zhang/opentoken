@@ -65,7 +65,7 @@ test('combo routes fall back before output, never after output, and round-robins
       ...runEnv,
       HOST: '127.0.0.1', PORT: String(port), MODELS: '',
       OPENROUTER_API_KEY: 'test-fixture', OPEN_TOKEN_LANES: 'openrouter',
-      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_COMBOS: JSON.stringify(combos),
+      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: '', OPEN_TOKEN_COMBOS: JSON.stringify(combos),
       MOCK_ATTEMPTS_FILE: attemptsFile,
     },
     stdio: ['ignore', 'ignore', 'pipe'],

@@ -32,6 +32,7 @@ import { classify, createAvailability, createStreamVerdict } from './availabilit
 import { createLaneBreakers } from './breakers.js'
 import { buildComboCatalog, comboChain, normalizeCombos, pruneRotation } from './combos.js'
 import { compressToolMessages } from './compress.js'
+import { buildAutoCombo, loadShortlist } from './shortlist.js'
 import {
   anthropicToChatCompletion,
   anthropicRequestToChat,
@@ -223,9 +224,10 @@ function loadComboDefinitions() {
 async function catalogWithCombos() {
   const base = await fetchCatalog()
   const definitions = loadComboDefinitions()
-  if (definitions.length === 0) return { items: base, combos: [] }
   pruneRotation(definitions)
   const combos = buildComboCatalog(definitions, base)
+  const auto = buildAutoCombo(loadShortlist(), base)
+  if (auto && !combos.some(combo => combo.id === auto.id)) combos.unshift(auto)
   return { items: [...base, ...combos], combos }
 }
 

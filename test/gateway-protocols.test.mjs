@@ -69,7 +69,7 @@ test('Responses and Anthropic endpoints bridge JSON, streaming, tools and errors
       ...runEnv,
       HOST: '127.0.0.1', PORT: String(port), MODELS: '',
       OPENROUTER_API_KEY: 'test-fixture', OPEN_TOKEN_LANES: 'openrouter',
-      OPEN_TOKEN_STATE_FILE: '',
+      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: '',
       OPEN_TOKEN_COMBOS: JSON.stringify([{ name: 'proto', models: ['m-free'] }]),
     },
     stdio: ['ignore', 'ignore', 'pipe'],

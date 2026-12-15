@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+/**
+ * 测试当前目录中的全部候选，生成 `combo:auto` 使用的短名单。
+ *
+ * 用法：npm run shortlist
+ * 只使用本地回环网关；短请求、短输出、每车道顺序执行，遇到 OpenCode
+ * 车道配额墙后停止该车道剩余请求，避免刷上游。
+ */
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { qualityScore, saveShortlist, shortlistPath } from '../src/shortlist.js'
+
+const BASE = (process.env.OPEN_TOKEN_BASE_URL || 'http://127.0.0.1:8799/v1').replace(/\/+$/, '')
+const url = new URL(BASE)
+if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.protocol !== 'http:') {
+  throw new Error('Use a loopback HTTP gateway URL')
+}
+const LIMIT = Number(process.env.OPEN_TOKEN_SHORTLIST_LIMIT || 12)
+const TIMEOUT_MS = Number(process.env.OPEN_TOKEN_TEST_TIMEOUT_MS || 45_000)
+const ORIGIN = new URL(BASE)
+const CHAT_PATH = `${ORIGIN.pathname.replace(/\/+$/, '')}/chat/completions`
+
+function postChat(body, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body)
+    const req = http.request({
+      host: ORIGIN.hostname,
+      port: ORIGIN.port || 80,
+      path: CHAT_PATH,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(data),
+        'x-open-token-manual-probe': '1',
+      },
+    }, (res) => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.setTimeout(timeoutMs, () => req.destroy(new Error('timeout')))
+    req.on('error', reject)
+    req.end(data)
+  })
+}
+
+const catalog = (await (await fetch(`${BASE}/models?all=1`, { signal: AbortSignal.timeout(20_000) })).json()).data
+const byId = new Map(catalog.map(m => [m.id, m]))
+const byLane = new Map()
+for (const model of catalog) {
+  if (!byLane.has(model.lane)) byLane.set(model.lane, [])
+  byLane.get(model.lane).push(model)
+}
+
+async function testModel(model) {
+  const started = Date.now()
+  try {
+    const response = await postChat({
+      model: model.id,
+      messages: [{ role: 'user', content: 'ping' }],
+      max_tokens: 8,
+      stream: false,
+    }, TIMEOUT_MS)
+    const text = response.text
+    let parsed
+    try { parsed = JSON.parse(text) } catch {}
+    const message = parsed?.choices?.[0]?.message ?? {}
+    return {
+      id: model.id,
+      lane: model.lane,
+      status: response.status,
+      ok: response.status >= 200 && response.status < 300,
+      ms: Date.now() - started,
+      textLen: typeof message.content === 'string' ? message.content.length : 0,
+      reasoningLen: typeof message.reasoning_content === 'string' ? message.reasoning_content.length : 0,
+      error: response.status >= 200 && response.status < 300 ? null : String(parsed?.error?.type || parsed?.error?.code || text.slice(0, 160)),
+    }
+  } catch (err) {
+    return {
+      id: model.id, lane: model.lane, status: null, ok: false,
+      ms: Date.now() - started, textLen: 0, reasoningLen: 0, error: String(err?.name || err),
+    }
+  }
+}
+
+async function testLane(lane, models) {
+  const results = []
+  let laneBlocked = false
+  for (const model of models) {
+    if (laneBlocked) {
+      results.push({ id: model.id, lane, status: null, ok: false, ms: 0, textLen: 0, reasoningLen: 0, error: 'lane_quota' })
+      continue
+    }
+    const result = await testModel(model)
+    results.push(result)
+    if (lane === 'opencode' && result.status === 429 &&
+        ['FreeUsageLimitError', 'lane_cooldown', 'rate_limit_error'].includes(result.error)) {
+      laneBlocked = true
+    }
+  }
+  return results
+}
+
+const laneResults = await Promise.all([...byLane.entries()].map(([lane, models]) => testLane(lane, models)))
+const results = laneResults.flat()
+const successes = results.filter(r => r.ok).map(r => byId.get(r.id)).filter(Boolean)
+successes.sort((a, b) => qualityScore(a) - qualityScore(b))
+const shortlist = successes.slice(0, LIMIT).map(m => m.id)
+const file = saveShortlist(shortlist, { testedAt: Date.now() })
+
+const outDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'test-results')
+fs.mkdirSync(outDir, { recursive: true })
+const report = path.join(outDir, `shortlist-${new Date().toISOString().replace(/[:.]/g, '-')}.json`)
+fs.writeFileSync(report, JSON.stringify({
+  testedAt: new Date().toISOString(),
+  gateway: BASE,
+  total: results.length,
+  success: successes.length,
+  shortlist,
+  results,
+}, null, 2))
+
+const failures = results.filter(r => !r.ok)
+console.log(JSON.stringify({
+  total: results.length,
+  success: successes.length,
+  failures: failures.length,
+  shortlist,
+  shortlistFile: file,
+  report,
+}, null, 2))

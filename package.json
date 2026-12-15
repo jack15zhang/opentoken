@@ -10,10 +10,11 @@
   },
   "scripts": {
     "start": "node src/gateway.js",
-    "check": "node --check src/gateway.js && node --check src/catalog.js && node --check src/channel.js && node --check src/adapter/seam.js && node --check src/availability.js && node --check src/breakers.js && node --check src/combos.js && node --check src/compress.js && node --check src/protocols.js && node --check scripts/probe-model.mjs",
+    "check": "node --check src/gateway.js && node --check src/catalog.js && node --check src/channel.js && node --check src/adapter/seam.js && node --check src/availability.js && node --check src/breakers.js && node --check src/combos.js && node --check src/compress.js && node --check src/protocols.js && node --check src/shortlist.js && node --check scripts/probe-model.mjs && node --check scripts/refresh-shortlist.mjs",
     "smoke": "node scripts/smoke.mjs",
     "test": "node --test",
-    "probe": "node scripts/probe-model.mjs"
+    "probe": "node scripts/probe-model.mjs",
+    "shortlist": "node scripts/refresh-shortlist.mjs"
   },
   "keywords": [
     "openai-compatible",

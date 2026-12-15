@@ -37,7 +37,7 @@ test('models view supports region exposure and explicit sorting', { timeout: 15_
     cwd: root,
     env: {
       ...runEnv, HOST: '127.0.0.1', PORT: String(port), MODELS: '',
-      OPENROUTER_API_KEY: 'test-fixture', OPEN_TOKEN_LANES: 'openrouter', OPEN_TOKEN_STATE_FILE: '',
+      OPENROUTER_API_KEY: 'test-fixture', OPEN_TOKEN_LANES: 'openrouter', OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: '',
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })

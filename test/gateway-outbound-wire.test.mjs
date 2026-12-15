@@ -59,7 +59,7 @@ test('Chat requests to OpenCode responses/messages models use the outbound proto
       ...runEnv,
       HOST: '127.0.0.1', PORT: String(port), MODELS: '',
       OPENROUTER_API_KEY: '', OPEN_TOKEN_LANES: 'opencode',
-      OPEN_TOKEN_STATE_FILE: '', MOCK_ATTEMPTS_FILE: attemptsFile,
+      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: '', MOCK_ATTEMPTS_FILE: attemptsFile,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })

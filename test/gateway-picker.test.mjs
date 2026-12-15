@@ -35,7 +35,7 @@ test('catalog makes no inference calls; explicit probe restores a refused model'
     cwd: root, env: {
       ...runEnv, HOST: '127.0.0.1', PORT: String(port), MODELS: '',
       OPENROUTER_API_KEY: 'test-fixture', OPEN_TOKEN_LANES: 'openrouter',
-      OPEN_TOKEN_STATE_FILE: '',
+      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: '',
     }, stdio: ['ignore', 'ignore', 'pipe'],
   })
   let logs = ''

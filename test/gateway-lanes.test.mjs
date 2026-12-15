@@ -77,6 +77,7 @@ async function startGateway(t, { stateFile, attemptsFile }) {
       HOST: '127.0.0.1', PORT: String(port), MODELS: '',
       OPENROUTER_API_KEY: '', OPEN_TOKEN_LANES: '',
       OPEN_TOKEN_STATE_FILE: stateFile,
+      OPEN_TOKEN_SHORTLIST_FILE: '',
       MOCK_ATTEMPTS_FILE: attemptsFile,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
