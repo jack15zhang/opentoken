@@ -205,15 +205,11 @@ function sortModels(items, sort) {
     })
   }
   if (sort === 'recommended') {
-    // 默认视图：可用的先出、拒绝的沉底；同状态内先按实测延迟，再按质量粗排。
-    const latency = shortlistLatency()
+    // 默认视图：可用的先出、拒绝的沉底；同状态内按质量粗排（人工优先级 + 能力）。
     return copy.sort((a, b) => {
       const left = STATE_ORDER[availability.get(a.id).state] ?? STATE_ORDER.unknown
       const right = STATE_ORDER[availability.get(b.id).state] ?? STATE_ORDER.unknown
       if (left !== right) return left - right
-      const leftMs = latency.get(a.id) ?? Number.POSITIVE_INFINITY
-      const rightMs = latency.get(b.id) ?? Number.POSITIVE_INFINITY
-      if (leftMs !== rightMs) return leftMs - rightMs
       return qualityScore(a) - qualityScore(b)
     })
   }
@@ -233,8 +229,8 @@ function shortlistLatency() {
 
 /**
  * 降级链排序：已知可用的排前面、未知次之、冷却中的沉后；不存在/额度耗尽/车道锁直接剔除。
- * 同状态内依次比较 `prefer`（显式优先）、实测延迟、模型参数（上下文/输出/能力，与列表质量分同源），
- * 最后才回落到 combo 配置顺序。延迟优先，模型参数只作同延迟时的次序。
+ * 同状态内依次比较 `prefer`（显式优先）、模型参数（上下文/输出/能力，与列表质量分同源）、
+ * 实测延迟，最后才回落到 combo 配置顺序。
  */
 function orderChainByLiveness(members, { manual = false, prefer, latency, keepOrder = false } = {}) {
   const rank = { available: 0, unknown: 1, throttled: 2, 'region-blocked': 3, unavailable: 4, 'quota-exhausted': 5, 'lane-locked': 6 }
@@ -251,13 +247,13 @@ function orderChainByLiveness(members, { manual = false, prefer, latency, keepOr
     const leftPreferred = prefer && prefer.has(left.member.id) ? 0 : 1
     const rightPreferred = prefer && prefer.has(right.member.id) ? 0 : 1
     if (leftPreferred !== rightPreferred) return leftPreferred - rightPreferred
-    // 先比实测延迟：快的先出，没测过的排在后面。
+    // 先比模型参数：上下文、最大输出与能力更强（qualityScore 更小）的成员先出。
+    const byParameter = qualityScore(left.member) - qualityScore(right.member)
+    if (byParameter !== 0) return byParameter
+    // 同状态内用实测延迟排序，没测过的排在后面，避免慢成员抢占。
     const leftMs = latency?.get(left.member.id) ?? Number.POSITIVE_INFINITY
     const rightMs = latency?.get(right.member.id) ?? Number.POSITIVE_INFINITY
     if (leftMs !== rightMs) return leftMs - rightMs
-    // 延迟相同再比模型参数：上下文、最大输出与能力更强（qualityScore 更小）的成员先出。
-    const byParameter = qualityScore(left.member) - qualityScore(right.member)
-    if (byParameter !== 0) return byParameter
     return left.index - right.index
   })
   return live.map(row => row.member)

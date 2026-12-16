@@ -125,10 +125,9 @@ async function testLane(lane, models) {
 const laneResults = await Promise.all([...byLane.entries()].map(([lane, models]) => testLane(lane, models)))
 const results = laneResults.flat()
 const successes = results.filter(r => r.ok).map(r => byId.get(r.id)).filter(Boolean)
-// 每个条目带实测总耗时：排序先看最小延迟，其次才是模型参数；没测到延迟的沉底。
+successes.sort((a, b) => qualityScore(a) - qualityScore(b))
+// 每个条目带实测总耗时，供网关在可用性相同时优先选更快的成员。
 const msById = new Map(results.filter(r => r.ok).map(r => [r.id, r.ms]))
-const msOf = entry => (Number.isFinite(msById.get(entry.id)) ? msById.get(entry.id) : Number.MAX_SAFE_INTEGER)
-successes.sort((a, b) => msOf(a) - msOf(b) || qualityScore(a) - qualityScore(b))
 const successByLane = new Map()
 for (const entry of successes) {
   if (!successByLane.has(entry.lane)) successByLane.set(entry.lane, [])
@@ -149,8 +148,6 @@ for (const entry of successes) {
   if (picked.length >= LIMIT) break
   add(entry)
 }
-// 车道均衡只决定保留哪些成员，最终顺序仍以延迟为准（同延迟再比质量）。
-picked.sort((a, b) => msOf(a) - msOf(b) || qualityScore(a) - qualityScore(b))
 const shortlist = picked.slice(0, LIMIT).map(m => ({ id: m.id, ms: msById.get(m.id) }))
 const file = saveShortlist(shortlist, { testedAt: Date.now() })
 
