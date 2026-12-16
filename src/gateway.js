@@ -32,6 +32,7 @@ import { classify, createAvailability, createStreamVerdict } from './availabilit
 import { createLaneBreakers } from './breakers.js'
 import { buildComboCatalog, comboChain, normalizeCombos, pruneRotation } from './combos.js'
 import { compressToolMessages } from './compress.js'
+import { startRecoveryProber } from './recovery.js'
 import { buildAutoCombo, loadShortlist, qualityScore } from './shortlist.js'
 import {
   anthropicToChatCompletion,
@@ -278,9 +279,13 @@ function loadComboDefinitions() {
   }
 }
 
+/** 当前真实目录 id；恢复探测只处理仍然存在的模型，避免旧测试条目反复打空。 */
+let lastCatalogIds = new Set()
+
 /** 目录 + 当前配置生成的组合虚拟模型。 */
 async function catalogWithCombos() {
   const base = await fetchCatalog()
+  lastCatalogIds = new Set(base.map(model => model.id))
   const definitions = loadComboDefinitions()
   pruneRotation(definitions)
   const combos = buildComboCatalog(definitions, base)
@@ -844,6 +849,7 @@ const server = http.createServer(async (req, res) => {
         lanes: enabledLanes(),
         lane_breakers: Object.fromEntries(enabledLanes().map(lane => [lane, breakers.get(lane)])),
         state_file: stateFile ? 'enabled' : 'disabled',
+        recovery: recovery.stats(),
       })
     }
 
@@ -1013,7 +1019,54 @@ server.listen(PORT, HOST, () => {
   if (!KEY) console.error('[fmr] 警告：OPENROUTER_API_KEY 未设置，OpenRouter 车道聊天请求将返回 401；公共免费车道不需要它')
 })
 
+/**
+ * 内部探测：绕开本地冷却拦截，向上游发一次极短请求，用真实结果刷新状态。
+ * 与外部请求共用同一出口与日志，marked 为 manual 以免被 modelGate 拦回。
+ */
+async function probeModelInternally(id, { timeoutMs = 20_000 } = {}) {
+  try {
+    const { items } = await catalogWithCombos()
+    const entry = items.find(row => row.id === id)
+    if (!entry || entry.lane === 'combo') return 'missing'
+    const upstream = upstreamRequest({ ...entry, wire: 'chat' }, false)
+    if (upstream.error) return 'failed'
+    const startedAt = Date.now()
+    const response = await fetch(upstream.url, {
+      method: 'POST',
+      headers: upstream.headers,
+      body: JSON.stringify({ model: entry.upstreamId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, stream: false }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const retryAfter = response.headers.get('retry-after')
+    const text = await response.text()
+    let parsed
+    try { parsed = JSON.parse(text) } catch {}
+    const state = classify(response.status, parsed)
+    noteOutcome(entry, id, state, startedAt, retryAfter, parsed)
+    if (state === 'available') breakers.clear(entry.lane)
+    return state === 'available' ? 'available' : 'failed'
+  } catch {
+    return 'failed'
+  }
+}
+
+const recovery = startRecoveryProber({
+  enabled: stateFile !== null && process.env.OPEN_TOKEN_RECOVERY !== '0',
+  intervalMs: Number(process.env.OPEN_TOKEN_RECOVERY_INTERVAL_MS) || undefined,
+  probeWithinMs: Number(process.env.OPEN_TOKEN_RECOVERY_WITHIN_MS) || undefined,
+  candidates: () => availability.snapshot()
+    .filter(row => lastCatalogIds.has(row.id))
+    .filter(row => row.state === 'throttled' || row.state === 'quota-exhausted')
+    .map(row => ({ id: row.id, state: row.state, retryAt: row.retryAt })),
+  probe: (id) => probeModelInternally(id),
+  onResult: ({ id, outcome }) => {
+    if (outcome === 'available') seam.log(`recovery probe ok model=${id}`)
+  },
+})
+
 const shutdown = () => {
+  try { recovery.stop() } catch {}
   try { persistState() } catch {}
   server.close(() => process.exit(0))
 }
