@@ -151,7 +151,7 @@ const isManualProbe = (req) =>
   req.headers['x-open-token-manual-probe'] === '1' && isLoopbackAddress(req.socket.remoteAddress)
 
 /** 把目录项映射成 OpenAI 的 model 对象 */
-const toModelObject = (m) => ({
+const toModelObject = (m, latency) => ({
   id: m.id,
   object: 'model',
   created: 0,
@@ -164,6 +164,7 @@ const toModelObject = (m) => ({
   context_length: m.context,
   max_output_tokens: m.maxOutput,
   availability: availability.get(m.id),
+  ...(latency?.has(m.id) ? { latency_ms: latency.get(m.id) } : {}),
   capabilities: {
     vision: m.vision,
     reasoning: m.reasoning,
@@ -1036,7 +1037,8 @@ const server = http.createServer(async (req, res) => {
         items.filter(m => m.lane === 'combo' && Array.isArray(m.combo))
           .map(combo => [combo.id, comboChainOrdered(combo, full).map(m => m.id)]),
       )
-      return json(res, 200, { object: 'list', data: visible.map(toModelObject), trajectory })
+      const latency = shortlistLatency()
+      return json(res, 200, { object: 'list', data: visible.map(m => toModelObject(m, latency)), trajectory })
     }
 
     if (route === 'POST /v1/responses') {
