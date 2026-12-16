@@ -106,11 +106,12 @@ export function buildAutoCombo(shortlist, catalog) {
     .map(value => (typeof value === 'string' ? value : value?.id))
     .filter(Boolean)
   if (ids.length === 0) return null
+  // auto 用 smart：优先健康、冷却中的成员让位；实测延迟仍由网关的存活排序在同状态内提速。
   const definitions = normalizeCombos([{
     id: AUTO_COMBO_ID,
     name: 'Auto (tested)',
     models: ids,
-    strategy: 'fallback',
+    strategy: 'smart',
   }])
   return buildComboCatalog(definitions, catalog)[0] ?? null
 }

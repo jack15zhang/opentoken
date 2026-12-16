@@ -54,6 +54,24 @@ export function createAvailability({ now = Date.now, ttlMs = TTL_MS, onChange } 
     if (!row || (row.retryAt !== undefined ? time >= row.retryAt : time - row.at >= ttlMs)) return { state: 'unknown', at: null }
     return { state: row.state, at: row.at, ...(row.retryAt !== undefined ? { retryAt: row.retryAt } : {}) }
   }
+  /**
+   * 观测健康（供 combo smart 排序）：冷却窗口按 retryAt 判定，失败次数作为惩罚分。
+   * 不改变 picker 的可见性语义，只读。
+   */
+  function health(id, now = Date.now()) {
+    const row = rows.get(id)
+    if (!row) return { blockedUntil: 0, penalty: 0 }
+    const blockedUntil = row.retryAt !== undefined && row.retryAt > now ? row.retryAt : 0
+    const penalty = row.state === 'throttled' ? 1
+      : row.state === 'quota-exhausted' ? 3
+        : row.state === 'lane-locked' || row.state === 'region-blocked' ? 2 : 0
+    return { blockedUntil, penalty }
+  }
+  function healthMap(ids, now = Date.now()) {
+    const out = {}
+    for (const id of ids) out[id] = health(id, now)
+    return out
+  }
   function picker(items, { exposeRegion = false } = {}) {
     const refusedAll = items.length > 0 && items.every(m => {
       const state = get(m.id).state
@@ -81,7 +99,7 @@ export function createAvailability({ now = Date.now, ttlMs = TTL_MS, onChange } 
       })
     }
   }
-  return { record, get, picker, snapshot, restore }
+  return { record, get, health, healthMap, picker, snapshot, restore }
 }
 
 // Observe the same SSE bytes sent to the client; errors take precedence over deltas.

@@ -3,7 +3,7 @@
 **多 harness 的免费模型路由层** — 把 `dsh-our-free-model` 里值得学的那套架构，用我们自己的、可审计的方式重建。
 
 - 创建日期：2026-11-11
-- 状态：**多免费车道 + 自动短名单/组合路由 + 三协议/出站协议转换 + 工具压缩（40/40 测试通过，已部署本机 8799 与 OpenClaw 插件）**
+- 状态：**多免费车道 + 自动短名单/组合路由（fallback/round-robin/smart/usage/pace）+ 三协议/出站协议转换（responses/messages/systemone）+ 工具压缩（43/43 测试通过，已部署本机 8799 与 OpenClaw 插件）**
 - 上游研究来源：`Ebony-Vinyl/dsh-our-free-model`（MIT）— **只借鉴设计，不复制其账号池与凭据逻辑**
 
 ## 要解决什么
@@ -49,10 +49,10 @@ src/
   catalog.js        模型目录 + 免费模型筛选 + 可用性探测
   availability.js   模型状态、SSE 判定
   breakers.js       免费车道断路器
-  combos.js         combo:<name> 组合路由
+  combos.js         combo:<name> 组合路由（fallback / round-robin / smart / usage / pace）
   shortlist.js      open-token:auto 自动短名单
   compress.js       工具输出压缩
-  protocols.js      Chat <-> Responses / Anthropic 转换
+  protocols.js      Chat <-> Responses / Anthropic 转换（gateway.js 内另有 OpenCode systemone 决策封装）
   gateway.js        本地网关端点（HTTP，零依赖）
 docs/
   architecture.md    架构与五个可复用模式

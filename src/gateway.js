@@ -32,7 +32,7 @@ import { createSeam } from './adapter/seam.js'
 import { fetchCatalog, cacheAgeMs, LANE_DEFINITIONS, enabledLanes } from './catalog.js'
 import { classify, createAvailability, createStreamVerdict } from './availability.js'
 import { createLaneBreakers } from './breakers.js'
-import { buildComboCatalog, comboChain, normalizeCombos, pruneRotation } from './combos.js'
+import { buildComboCatalog, comboChain, isComboEntry, normalizeCombos, pruneRotation } from './combos.js'
 import { compressToolMessages } from './compress.js'
 import { startRecoveryProber } from './recovery.js'
 import { buildAutoCombo, loadShortlist, qualityScore } from './shortlist.js'
@@ -232,13 +232,15 @@ function shortlistLatency() {
  * 同状态内依次比较 `prefer`（显式优先）、模型参数（上下文/输出/能力，与列表质量分同源）、
  * 实测延迟，最后才回落到 combo 配置顺序。
  */
-function orderChainByLiveness(members, { manual = false, prefer, latency } = {}) {
+function orderChainByLiveness(members, { manual = false, prefer, latency, keepOrder = false } = {}) {
   const rank = { available: 0, unknown: 1, throttled: 2, 'region-blocked': 3, unavailable: 4, 'quota-exhausted': 5, 'lane-locked': 6 }
   const refused = new Set(['unavailable', 'lane-locked', 'quota-exhausted'])
   const live = members
     .map((member, index) => ({ member, index, state: availability.get(member.id).state }))
     .filter(row => manual || !refused.has(row.state))
   if (manual) return live.map(row => row.member)
+  // smart/usage/pace 由 comboChain 依据配额/用量读数排好序，存活过滤后保持该顺序。
+  if (keepOrder) return live.map(row => row.member)
   live.sort((left, right) => {
     const byState = (rank[left.state] ?? 1) - (rank[right.state] ?? 1)
     if (byState !== 0) return byState
@@ -255,6 +257,31 @@ function orderChainByLiveness(members, { manual = false, prefer, latency } = {})
     return left.index - right.index
   })
   return live.map(row => row.member)
+}
+
+/**
+ * 组合链里的叶子成员 id（按配置顺序展开后去重）。供 smart/usage/pace 的读数查表。
+ * 只读 catalog，不触碰游标。
+ */
+function comboMembers(entry, catalog) {
+  const byId = new Map(catalog.map(row => [row.id, row]))
+  const out = []
+  const seen = new Set()
+  for (const id of Array.isArray(entry?.combo) ? entry.combo : []) {
+    const row = byId.get(id)
+    if (!row || isComboEntry(row) || seen.has(row.id)) continue
+    seen.add(row.id)
+    out.push(row.id)
+  }
+  return out
+}
+
+// 每个模型的用量计数（成功交付的次数），只保存在进程内，不写盘。
+const usageCounts = new Map()
+function usageFor(ids) {
+  const out = {}
+  for (const id of ids) if (usageCounts.has(id)) out[id] = usageCounts.get(id)
+  return out
 }
 
 function combosFilePath() {
@@ -334,7 +361,7 @@ function upstreamRequest(entry, wantedStream) {
   const path = wire === 'responses'
     ? '/inference/openai/v1/responses'
     : wire === 'messages' ? '/inference/anthropic/v1/messages?beta=true' : def.chatPath
-  return { url: `${def.base}${path}`, headers, wire }
+  return { url: `${def.base}${path}`, headers, wire, systemone: entry.lane === 'opencode' && entry.wire === 'systemone' }
 }
 
 function encodeUpstreamPayload(entry, payload, wire) {
@@ -344,6 +371,107 @@ function encodeUpstreamPayload(entry, payload, wire) {
   return base
 }
 
+/**
+ * 发上游请求。OpenCode `systemone` 走独立的 /inference/systemone/v1/systemone 端点，
+ * 请求体与响应形状都与 Chat 不同（见 systemoneQuestionFromChat / systemoneToChatCompletion）。
+ */
+async function sendUpstream(entry, upstream, payload, signal) {
+  if (upstream.systemone) {
+    const def = LANE_DEFINITIONS[entry.lane]
+    const body = systemoneQuestionFromChat({ ...payload, model: entry.upstreamId })
+    return fetch(`${def.base}${SYSTEMONE_DECISION_URL}`, {
+      method: 'POST',
+      headers: { ...upstream.headers, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
+    })
+  }
+  return fetch(upstream.url, {
+    method: 'POST',
+    headers: upstream.headers,
+    body: JSON.stringify(encodeUpstreamPayload(entry, payload, upstream.wire)),
+    redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(300_000)]),
+  })
+}
+
+/**
+ * TypeSafe System One（OpenCode `systemone` 出站）不是聊天补全，而是“对文本/状态做的
+ * 概率决策”。Chat 请求里没有决策题结构，这里用固定问题把模型内容转成结构化选择/真值，
+ * 响应再包装回普通 Chat Completion（JSON 或 SSE），调用方仍然看到一条 assistant 文本。
+ *
+ * 依据：@ai-sdk/typesafe-ai 3.0.52（typesafe-ai-decision-model.ts / decision-api.ts）
+ * 的请求体 `{model,state,questions}` 与响应 `{model,answers,usage}`。
+ */
+const SYSTEMONE_DECISION_URL = '/inference/systemone/v1/systemone'
+const SYSTEMONE_CHAT_PROMPT = 'Classify what the user wants. If the message is a greeting or small talk, choose chat; if it asks for information or an answer, choose answer; if it asks you to do something, choose action; otherwise choose other.'
+
+function systemoneQuestionFromChat(payload) {
+  const messages = Array.isArray(payload?.messages) ? payload.messages : []
+  const lines = messages.map((m) => {
+    const role = typeof m?.role === 'string' ? m.role : 'user'
+    const text = textFromChatContent(m?.content)
+    return `${role}: ${text}`
+  }).filter(line => line.trim() !== '')
+  return {
+    model: payload?.model,
+    state: lines.join('\n').slice(0, 16_000),
+    questions: {
+      intent: {
+        type: 'choice',
+        instructions: SYSTEMONE_CHAT_PROMPT,
+        criteria: {
+          chat: 'Greetings, thanks, small talk',
+          answer: 'A question asking for information or an explanation',
+          action: 'A request to perform a task or change something',
+          other: 'Anything else',
+        },
+      },
+    },
+  }
+}
+
+function textFromChatContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(part => {
+    if (typeof part === 'string') return part
+    if (typeof part?.text === 'string') return part.text
+    if (typeof part?.content === 'string') return part.content
+    return ''
+  }).filter(Boolean).join('\n')
+}
+
+/** 把 System One 响应包装成 Chat Completions。 */
+function systemoneToChatCompletion(response, { model, decision } = {}) {
+  const answers = response?.answers ?? {}
+  const intent = answers.intent ?? Object.values(answers).find(a => a?.type === 'choice')
+  const choice = typeof intent?.choice === 'string' ? intent.choice : ''
+  const confidence = typeof intent?.confidence === 'number' ? intent.confidence : null
+  const reply = choice
+    ? `${choice}${confidence === null ? '' : ` (${Math.round(confidence * 100)}%)`}`
+    : 'other'
+  const usage = response?.usage ?? {}
+  return {
+    id: `chatcmpl-systemone-${Date.now().toString(36)}`,
+    object: 'chat.completion',
+    created: Math.floor(Date.now() / 1000),
+    model: model || response?.model || '',
+    choices: [{
+      index: 0,
+      message: { role: 'assistant', content: reply },
+      finish_reason: 'stop',
+    }],
+    usage: {
+      prompt_tokens: Number(usage.input_tokens) || 0,
+      completion_tokens: Number(usage.output_tokens) || 0,
+      total_tokens: (Number(usage.input_tokens) || 0) + (Number(usage.output_tokens) || 0),
+    },
+    systemone: { decision, choice, confidence, answers },
+  }
+}
+
 function decodeUpstreamBody(wire, text, model) {
   let parsed
   try { parsed = JSON.parse(text) } catch {
@@ -351,11 +479,13 @@ function decodeUpstreamBody(wire, text, model) {
   }
   if (wire === 'responses') return { chat: responsesToChatCompletion(parsed, { model }) }
   if (wire === 'messages') return { chat: anthropicToChatCompletion(parsed, { model }) }
+  if (wire === 'systemone') return { chat: systemoneToChatCompletion(parsed, { model, decision: true }) }
   return { chat: parsed }
 }
 
 function noteOutcome(entry, model, state, startedAt, retryAfter, payload) {
   availability.record(model, state, startedAt, retryAfter)
+  if (state === 'available') usageCounts.set(model, (usageCounts.get(model) ?? 0) + 1)
   const message = payload?.error?.message ?? payload?.message ?? ''
   if (state === 'available') {
     breakers.clear(entry.lane)
@@ -462,11 +592,28 @@ function sendAttemptError(res, last) {
 }
 
 /**
+ * 组合链的最终降级顺序：smart/usage/pace 先按配额/用量读数排，再做存活过滤并保持该顺序；
+ * 其他策略（fallback/round-robin）在存活过滤后按状态、参数、延迟重排。
+ * peek 不推进轮换游标，可用于 trajectory 预览。
+ */
+function comboChainOrdered(entry, catalog, { manual = false, peek = true } = {}) {
+  const ranked = ['smart', 'usage', 'pace'].includes(entry.strategy)
+  const members = comboMembers(entry, catalog)
+  return orderChainByLiveness(
+    comboChain(entry, catalog, {
+      peek,
+      ...(ranked ? { health: availability.healthMap(members), usage: usageFor(members) } : {}),
+    }),
+    { manual, latency: shortlistLatency(), keepOrder: ranked },
+  )
+}
+
+/**
  * 运行一个组合链。任何候选在产生正文/工具调用增量之前失败，都整段丢弃并尝试下一环。
  * 一旦已向客户端提交输出，后续失败只能按普通流错误结束，绝不重放已输出正文。
  */
 async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
-  const chain = orderChainByLiveness(comboChain(entry, catalog, { peek: true }), { manual, latency: shortlistLatency() })
+  const chain = comboChainOrdered(entry, catalog, { manual })
   if (chain.length === 0) {
     scheduleMemberRefresh(`empty ${entry.id}`)
     return json(res, 503, {
@@ -499,13 +646,7 @@ async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
     seam.log(`combo=${entry.id} try lane=${candidate.lane} model=${candidate.upstreamId}`)
     let response
     try {
-      response = await fetch(upstream.url, {
-        method: 'POST',
-        headers: upstream.headers,
-        body: JSON.stringify(encodeUpstreamPayload(candidate, payload, upstream.wire)),
-        redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(300_000)]),
-      })
+      response = await sendUpstream(candidate, upstream, payload, signal)
     } catch (err) {
       last = {
         status: 502,
@@ -533,9 +674,9 @@ async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
       continue
     }
 
-    if (upstream.wire !== 'chat') {
+    if (upstream.wire !== 'chat' || upstream.systemone) {
       const text = await response.text()
-      const decoded = decodeUpstreamBody(upstream.wire, text, payload.model)
+      const decoded = decodeUpstreamBody(upstream.systemone ? 'systemone' : upstream.wire, text, payload.model)
       if (decoded.error) {
         last = {
           status: 502,
@@ -893,7 +1034,7 @@ const server = http.createServer(async (req, res) => {
       // trajectory 暴露每个组合当前会按什么顺序降级，便于排查“为什么先打这个模型”。
       const trajectory = Object.fromEntries(
         items.filter(m => m.lane === 'combo' && Array.isArray(m.combo))
-          .map(combo => [combo.id, orderChainByLiveness(comboChain(combo, full, { peek: true }), { latency: shortlistLatency() }).map(m => m.id)]),
+          .map(combo => [combo.id, comboChainOrdered(combo, full).map(m => m.id)]),
       )
       return json(res, 200, { object: 'list', data: visible.map(toModelObject), trajectory })
     }
@@ -970,19 +1111,12 @@ const server = http.createServer(async (req, res) => {
       if (upstream.error) return json(res, 401, { error: { message: upstream.error, type: 'auth_error' } })
 
       const startedAt = Date.now()
-      const upstreamPayload = JSON.stringify(encodeUpstreamPayload(entry, outboundPayload, upstream.wire))
-      const response = await fetch(upstream.url, {
-        method: 'POST',
-        headers: upstream.headers,
-        body: upstreamPayload,
-        redirect: 'error',
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(300_000)]),
-      })
+      const response = await sendUpstream(entry, upstream, outboundPayload, controller.signal)
 
       const retryAfter = response.headers.get('retry-after')
       const isStream = (response.headers.get('content-type') || '').includes('text/event-stream')
 
-      if (upstream.wire !== 'chat') {
+      if (upstream.wire !== 'chat' || upstream.systemone) {
         const text = await response.text()
         let parsed
         try { parsed = JSON.parse(text) } catch {}
@@ -997,7 +1131,7 @@ const server = http.createServer(async (req, res) => {
             },
           }, retryAfter ? { 'retry-after': retryAfter } : {})
         }
-        const decoded = decodeUpstreamBody(upstream.wire, text, model)
+        const decoded = decodeUpstreamBody(upstream.systemone ? 'systemone' : upstream.wire, text, model)
         if (decoded.error) {
           noteOutcome(entry, model, 'unknown', startedAt, retryAfter)
           return json(res, 502, { error: { message: decoded.error, type: 'upstream_error' } })
@@ -1058,22 +1192,22 @@ async function probeModelInternally(id, { timeoutMs = 20_000 } = {}) {
     const { items } = await catalogWithCombos()
     const entry = items.find(row => row.id === id)
     if (!entry || entry.lane === 'combo') return 'missing'
-    const upstream = upstreamRequest({ ...entry, wire: 'chat' }, false)
+    const upstream = upstreamRequest(entry, false)
     if (upstream.error) return 'failed'
     const startedAt = Date.now()
-    const response = await fetch(upstream.url, {
-      method: 'POST',
-      headers: upstream.headers,
-      body: JSON.stringify({ model: entry.upstreamId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, stream: false }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    })
+    const payload = { model: entry.upstreamId, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, stream: false }
+    const response = await sendUpstream(entry, upstream, payload, AbortSignal.timeout(timeoutMs))
     const retryAfter = response.headers.get('retry-after')
     const text = await response.text()
     let parsed
     try { parsed = JSON.parse(text) } catch {}
-    const state = classify(response.status, parsed)
-    noteOutcome(entry, id, state, startedAt, retryAfter, parsed)
+    // 非 Chat 出站（responses/messages/systemone）的响应体要先转成 Chat 形状再判定可用性。
+    const decoded = response.ok && (upstream.wire !== 'chat' || upstream.systemone)
+      ? decodeUpstreamBody(upstream.systemone ? 'systemone' : upstream.wire, text, id)
+      : null
+    const subject = decoded?.chat ?? parsed
+    const state = classify(response.status, subject)
+    noteOutcome(entry, id, state, startedAt, retryAfter, subject)
     if (state === 'available') breakers.clear(entry.lane)
     return state === 'available' ? 'available' : 'failed'
   } catch {

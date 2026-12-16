@@ -8,8 +8,8 @@
 |---|---|---|
 | 发现与选型 | 免费车道和 Kilo 免费池；探测、状态显示、选模型 | 已接入并部署 OpenRouter、OpenCode 公共免密目录、Kilo `isFree` 免费池；支持车道命名空间、能力/隐私字段、状态持久化、OpenCode 车道断路。`/v1/models` 支持 `region=1` 暴露地区受限项、`sort=name|lane|availability`；`npm run probe` 输出首包/总耗时与 tokens/sec。完整选择器 UI 仍未对齐 |
 | 聚合与自带凭据 | 多提供方注册、发现、测试、Base URL 覆盖 | 仍只有 OpenRouter 自带 Key 车道；77 家提供商注册表、发现/测试/Base URL、本地模型与订阅未实现 |
-| 路由与恢复 | `combo:<name>`、正文输出前失效降级、受限的自动恢复 | 已实现 fallback / round-robin、嵌套组合、正文前降级、已输出正文不重放；smart/usage/pace 与纯思考同模型受限恢复待做 |
-| 协议和网关 | Chat Completions、Responses、Anthropic Messages；本地客户端接入 | 三种网关入口已实现并部署（JSON/SSE、工具调用、thinking、本地 `count_tokens`）；OpenCode 按 listing 的 `recommended_api` 选择 Chat/Responses/Messages 出站并转回 Chat，`systemone` 仍未实现 |
+| 路由与恢复 | `combo:<name>`、正文输出前失效降级、受限的自动恢复 | 已实现 fallback / round-robin / smart / usage / pace、嵌套组合、正文前降级、已输出正文不重放；纯思考同模型受限恢复待做 |
+| 协议和网关 | Chat Completions、Responses、Anthropic Messages；本地客户端接入 | 三种网关入口已实现并部署（JSON/SSE、工具调用、thinking、本地 `count_tokens`）；OpenCode 按 listing 的 `recommended_api` 选择 Chat/Responses/Messages/systemone 出站并转回 Chat |
 | 推理与上下文 | 推理档位、预算、工具输出压缩、可选 Headroom | 工具输出压缩已实现（默认开启，报错原样保留）；推理档位只透传 `reasoning_effort`/Responses `reasoning.effort`，预算、Anthropic thinking 映射和 Headroom 未完成 |
 | 用量与操作界面 | 模型选择器、路由配置、用量看板、逐请求日志与设置 | OpenClaw 模型列表可用；其余缺失。使用受支持的 OpenClaw 界面和机制，不照搬 dsh 私有接口 |
 | 扩展与运维 | 扩展中心、签名校验、公告、更新与回滚 | 未实现；默认沿用 OpenClaw 的受管安装、更新和审批，不引入独立后台远程更新 |
@@ -33,7 +33,7 @@
 - **持久化**：模型状态和车道断路窗口写入 `~/.local/state/open-token/state.json`（可用 `OPEN_TOKEN_STATE_FILE` 覆盖；空值关闭），0600 权限、原子替换，不含凭据或对话。测试覆盖重启后继续拒绝，直到手动探测恢复。
 - **组合路由**：`combo:<name>` 虚拟模型，支持 `fallback` 与 `round-robin`（含 stickyLimit）、嵌套组合、成员缺失丢弃、容量取交集、`combo` 不被 picker 隐藏。SSE 候选在出现正文/工具调用增量前失败会整段丢弃并换下一环；思考增量不算正文；一旦输出已提交，后续错误只按正常流结束，不跨模型重放。
 - **协议入口**：新增 `POST /v1/responses`、`POST /v1/messages`、`POST /v1/messages/count_tokens`。覆盖文本、工具调用、thinking、图像块基本转换、JSON 与 SSE 事件、错误信封和本地 token 估算。所有入口复用同一个 Chat 转发器，因此也继承车道断路、组合路由和状态记录。
-- **出站协议**：OpenCode 模型按 listing 的 `recommended_api` 走 `responses` 或 `messages` 端点；请求由 Chat 转换过去，响应再转回 Chat，流式客户端收到合成 Chat SSE。`systemone` 仍按 Chat 处理，尚未实现专用协议。
+- **出站协议**：OpenCode 模型按 listing 的 `recommended_api` 走 `responses`、`messages` 或 `systemone` 端点；请求由 Chat 转换过去，响应再转回 Chat，流式客户端收到合成 Chat SSE。`systemone` 走 `/inference/systemone/v1/systemone` 决策协议（`{model,state,questions}` → `{answers,usage}`，形状依据 `@ai-sdk/typesafe-ai` 3.0.52），由固定意图选择题包装回 Chat；属于服务端可达，不等价于原生 Chat 模型。
 - **视图与测速**：`/v1/models` 新增 `region=1` 与 `sort=name|lane|availability`；`npm run probe` 输出 `firstEventMs`、`elapsedMs`、`outputTokens`、`tokensPerSec`。
 - **工具压缩**：请求发出前压缩 `role:"tool"` 的长输出，折叠重复行、截断超长行；报错结果原样保留，`OPEN_TOKEN_COMPRESS_TOOL_OUTPUT=0` 可关闭。
 - **自动短名单**：`open-token:auto` 读取 `~/.config/open-token/shortlist.json`，默认保留 **8** 个候选，并尽量保证每个可用车道至少 2 个；按可用状态、模型参数和实测延迟排序。某个模型 429/不可用时在正文前切到下一环。`npm run shortlist` 做全量重排，`refresh-members` 每 6 小时增量复测；连续失败 3 次淘汰，组合全部失败时触发一次 10 分钟防抖的增量刷新。旧 `combo:auto` 仍可解析，但列表只展示新名字。
@@ -50,8 +50,8 @@
 
 ### 仍未对齐
 
-- OpenCode `systemone` 线协议尚未实现；Responses / Messages 出站已按 listing 的 `recommended_api` 转换。
-- 组合策略 smart / usage / pace；纯思考 EOF/空停的同模型受限恢复；用户取消与流截断的更细粒度验收。
+- OpenCode `systemone` 线协议已实现（决策端点 + Chat 包装），但没有原生决策题结构；Responses / Messages / systemone 出站均按 listing 的 `recommended_api` 转换。
+- 组合策略 smart / usage / pace 已实现（依赖调用方传入的配额/用量读数，用量计数为进程内）；纯思考 EOF/空停的同模型受限恢复；用户取消与流截断的更细粒度验收。
 - 完整选择器 UI、逐项探测记录；地区视图/排序/手动测速已有命令行与小范围接口。
 - 插件已改为 no-auth provider（公共免费车道不需要 OpenClaw 保存 Key），并已安装启用。
 
@@ -71,14 +71,16 @@
 - [x] `/v1/responses`、`/v1/messages`、`/v1/messages/count_tokens`，JSON/SSE、工具调用、thinking、基础多模态与错误信封。
 - [x] OpenCode `responses`/`messages` 出站协议、`/v1/models` 地区与排序视图、`probe` 延迟/吞吐指标、工具输出压缩；离线 29/29 通过。
 - [x] `open-token:auto` 自动短名单、`npm run shortlist` 候选测试与刷新；离线 40/40 通过。
+- [x] `smart`/`usage`/`pace` 组合策略与 `systemone` 出站转换；离线 43/43 通过（含 systemone 端点包装、smart 排序用例）。
+- [x] 隔离端口实测 `opencode/jev-1.13-free`：Chat 200 `action (100%)`、流式 SSE、`/v1/messages`、`/v1/responses` 均返回 200。
 - [x] 隔离端口真实目录（40 候选）、Kilo Chat/Anthropic/Responses 联通；OpenCode 429 断路与本地拒绝验证。
 - [x] 提交 `0c61c09` 已推送到 GitHub `main`；8799 网关已重启为新版；OpenClaw 插件 generation 4 已安装并加载。
 - [x] 提交 `6799a27` 已推送；8799 已重启；当前 39 个候选、地区/排序视图、probe 指标与工具压缩已生效。
 
 ### 剩余工作（按依赖顺序）
 
-- [ ] **P0 剩余**：OpenCode `systemone` 出站协议、完整选择器 UI、逐项探测记录、正常/404/断网/恢复的更完整实测。
-- [ ] **P1 剩余**：smart/usage/pace、纯思考 EOF/空停同模型受限恢复、用户取消与流截断细粒度验收、完整多模态/工具兼容回归。
+- [ ] **P0 剩余**：完整选择器 UI、逐项探测记录、正常/404/断网/恢复的更完整实测。
+- [ ] **P1 剩余**：纯思考 EOF/空停同模型受限恢复、用户取消与流截断细粒度验收、完整多模态/工具兼容回归。
 - [ ] **P2 渠道、推理与上下文**：对齐官方授权的自带 Key 渠道、提供方发现/测试及 Base URL 设置；评估本地模型和订阅接入；补推理档位/输出预算/Anthropic thinking 映射；工具输出压缩已完成，可选本地 Headroom 未做。
 - [ ] **P3 OpenClaw 界面与运维**：迁移模型选择器、渠道与路由设置、用量看板、日志、网关鉴权和客户端接入；评估受管插件扩展、签名校验、公告、更新与回滚的 OpenClaw 等效实现。
 - [ ] **全程验收**：按固定上游版本建立对照测试；完成真实上游调用、跨宿主兼容验证、第三方许可证与来源核对、打包/安装/升级/回滚检查。分别记录「离线通过」「真实联通」「已部署」。

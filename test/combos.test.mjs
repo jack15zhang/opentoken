@@ -36,7 +36,7 @@ test('normalizeCombos creates stable ids, drops empty chains, and falls back unk
   assert.equal(combos.length, 2)
   assert.equal(combos[0].id, 'combo:my-fast-chain')
   assert.deepEqual(combos[0].models, ['a', 'b'])
-  assert.equal(combos[0].strategy, 'fallback')
+  assert.equal(combos[0].strategy, 'smart')
   assert.equal(combos[1].id, 'combo:explicit')
   assert.equal(combos[1].strategy, 'round-robin')
   assert.equal(combos[1].stickyLimit, 2)
@@ -84,4 +84,43 @@ test('round-robin rotates at stickyLimit and peek does not consume a turn', () =
   assert.deepEqual(comboChain(entry, catalog).map(m => m.id), ['b', 'c', 'a'])
   assert.deepEqual(comboChain(entry, catalog).map(m => m.id), ['b', 'c', 'a'])
   assert.deepEqual(comboChain(entry, catalog).map(m => m.id), ['c', 'a', 'b'])
+})
+
+test('smart orders healthy first, honors quota reset and sticky hold', () => {
+  resetRotation()
+  const catalog = [member('a'), member('b'), member('c')]
+  const entry = { id: 'combo:smart', lane: 'combo', combo: ['a', 'b', 'c'], strategy: 'smart', stickyLimit: 2 }
+  const now = 1_000_000
+  const quota = {
+    a: { status: 'ok', checkedAt: new Date(now - 1000).toISOString(), windows: [{ remainingPercent: 80, resetsAt: new Date(now + 60_000).toISOString() }] },
+    b: { status: 'ok', checkedAt: new Date(now - 1000).toISOString(), windows: [{ remainingPercent: 80, resetsAt: new Date(now + 30_000).toISOString() }] },
+  }
+  const first = comboChain(entry, catalog, { now, quota, peek: true }).map(m => m.id)
+  assert.deepEqual(first, ['b', 'a', 'c'])
+  // 健康首选在 stickyLimit 内保持，即使 b 的重置时间更早。
+  assert.deepEqual(comboChain(entry, catalog, { now, quota }).map(m => m.id), ['b', 'a', 'c'])
+  assert.deepEqual(comboChain(entry, catalog, { now, quota }).map(m => m.id), ['b', 'a', 'c'])
+  // 达到 stickyLimit 后回到配额排序
+  const settled = comboChain(entry, catalog, { now, quota })
+  assert.deepEqual(settled.map(m => m.id), ['b', 'a', 'c'])
+  // 冷却/耗尽优先于顺序
+  const health = { b: { blockedUntil: now + 10_000, penalty: 0 } }
+  assert.deepEqual(comboChain(entry, catalog, { now, quota, health, peek: true }).map(m => m.id), ['a', 'c', 'b'])
+})
+
+test('usage orders by lowest recorded usage and pace by highest remaining-per-hour', () => {
+  resetRotation()
+  const catalog = [member('a'), member('b')]
+  const usageEntry = { id: 'combo:usage', lane: 'combo', combo: ['a', 'b'], strategy: 'usage' }
+  assert.deepEqual(
+    comboChain(usageEntry, catalog, { usage: { a: 12, b: 3 } }).map(m => m.id),
+    ['b', 'a'],
+  )
+  const paceEntry = { id: 'combo:pace', lane: 'combo', combo: ['a', 'b'], strategy: 'pace' }
+  const now = 1_000_000
+  const quota = {
+    a: { status: 'ok', checkedAt: new Date(now - 1000).toISOString(), windows: [{ kind: 'weekly', remainingPercent: 10, resetsAt: new Date(now + 3_600_000).toISOString() }] },
+    b: { status: 'ok', checkedAt: new Date(now - 1000).toISOString(), windows: [{ kind: 'weekly', remainingPercent: 20, resetsAt: new Date(now + 3_600_000).toISOString() }] },
+  }
+  assert.deepEqual(comboChain(paceEntry, catalog, { now, quota }).map(m => m.id), ['b', 'a'])
 })

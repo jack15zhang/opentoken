@@ -63,7 +63,7 @@ test('auto combo expands only existing shortlist members', () => {
   const combo = buildAutoCombo({ models: ['b', 'missing', 'a'] }, catalog)
   assert.equal(combo.id, 'open-token:auto')
   assert.deepEqual(combo.combo, ['b', 'a'])
-  assert.equal(combo.strategy, 'fallback')
+  assert.equal(combo.strategy, 'smart')
 })
 
 test('shortlist entries may carry measured latency without breaking id resolution', async () => {

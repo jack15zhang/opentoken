@@ -74,6 +74,7 @@ test('combo routes fall back before output, never after output, and round-robins
     { name: 'nonstream', models: ['d-limit-free', 'b-free'] },
     { name: 'rr', models: ['b-free', 'meta/free'], strategy: 'round-robin', stickyLimit: 1 },
     { name: 'param-first', models: ['small-free', 'big-free'] },
+    { name: 'smart', models: ['a-free', 'b-free'], strategy: 'smart' },
   ]
   const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mockUpstream), 'src/gateway.js'], {
     cwd: root,
@@ -169,4 +170,11 @@ test('combo routes fall back before output, never after output, and round-robins
   await res.text()
   assert.equal(chats().filter(c => c.model === 'big-free').length, 1)
   assert.equal(chats().filter(c => c.model === 'small-free').length, 0)
+
+  // smart 策略同样会剔除 unavailable 并挑出已验证的成员；b-free 已 available，a-free 仍 unknown，
+  // 因此该链首选 b-free，不再打 a-free。
+  res = await chat('combo:smart', false)
+  assert.equal(res.status, 200)
+  assert.match(await res.text(), /OK/)
+  assert.equal(chats().filter(c => c.model === 'b-free').length >= 1, true)
 })

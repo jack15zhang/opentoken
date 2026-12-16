@@ -112,3 +112,63 @@ test('Chat requests to OpenCode responses/messages models use the outbound proto
   assert.ok(Array.isArray(msg.body.messages))
   assert.equal(msg.body.max_tokens, 32)
 })
+
+test('Chat requests to OpenCode systemone models use the decision endpoint and wrap the answer', { timeout: 20_000 }, async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'open-token-wire-so-'))
+  const attemptsFile = path.join(tmp, 'attempts.jsonl')
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const upstream = `
+import fs from 'node:fs';
+const logFile = process.env.MOCK_ATTEMPTS_FILE;
+globalThis.fetch = async (url, options = {}) => {
+  url = String(url);
+  const method = options.method || 'GET';
+  const body = options.body ? JSON.parse(Buffer.from(options.body).toString()) : null;
+  fs.appendFileSync(logFile, JSON.stringify({ url, method, body }) + '\\n');
+  if (method === 'GET') return Response.json({ data: [
+    { id: 'oc-sys-free', name: 'Sys', recommended_api: 'systemone', api: { systemone: {} }, cost: { text: { input: { price: 0 }, output: { price: 0 } } }, limit: { context: 64000, output: 8000 } },
+  ] });
+  if (method === 'POST' && url.endsWith('/inference/systemone/v1/systemone')) {
+    return Response.json({ model: 'oc-sys-free', answers: { intent: { type: 'choice', choice: 'answer', confidence: 0.9, probabilities: { answer: 0.9, chat: 0.1 } } }, usage: { input_tokens: 20, output_tokens: 4 } });
+  }
+  return Response.json({ error: { message: 'unexpected endpoint' } }, { status: 500 });
+};`
+  const port = await freePort()
+  const base = `http://127.0.0.1:${port}/v1`
+  const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(upstream), 'src/gateway.js'], {
+    cwd: root,
+    env: {
+      ...runEnv,
+      HOST: '127.0.0.1', PORT: String(port), MODELS: '',
+      OPENROUTER_API_KEY: '', OPEN_TOKEN_LANES: 'opencode',
+      OPEN_TOKEN_STATE_FILE: '', OPEN_TOKEN_SHORTLIST_FILE: '', MOCK_ATTEMPTS_FILE: attemptsFile,
+    },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  })
+  let logs = ''
+  child.stderr.on('data', chunk => { logs += chunk })
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill()
+      await once(child, 'exit')
+    }
+  })
+  for (let i = 0; i < 50 && !logs.includes('listening'); i++) await new Promise(r => setTimeout(r, 40))
+  assert.match(logs, /listening/)
+
+  const res = await fetch(`${base}/chat/completions`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'opencode/oc-sys-free', messages: [{ role: 'user', content: 'What is the capital of France?' }] }),
+    signal: AbortSignal.timeout(4000),
+  })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.choices[0].message.content, 'answer (90%)')
+  assert.equal(body.usage.total_tokens, 24)
+  const posts = fs.readFileSync(attemptsFile, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse).filter(r => r.method === 'POST')
+  assert.equal(posts.length, 1)
+  assert.ok(posts[0].url.endsWith('/inference/systemone/v1/systemone'))
+  assert.equal(posts[0].body.model, 'oc-sys-free')
+  assert.ok(typeof posts[0].body.state === 'string' && posts[0].body.state.includes('capital of France'))
+  assert.equal(posts[0].body.questions.intent.type, 'choice')
+})
