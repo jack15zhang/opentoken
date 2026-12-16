@@ -21,7 +21,7 @@ globalThis.fetch = async (url, options = {}) => {
   const body = options.body ? JSON.parse(Buffer.from(options.body).toString()) : null;
   fs.appendFileSync(logFile, JSON.stringify({ url, method, model: body?.model || null, stream: body?.stream === true }) + '\\n');
   if (method === 'GET') {
-    // small-free 更快（短名单 ms 更低），big-free 参数更强（更大上下文/输出）；用于验证参数优先于延迟。
+    // small-free 更快（短名单 ms 更低），big-free 参数更强（更大上下文/输出）；用于验证延迟优先于参数。
     const ids = ['a-free','a-reason-free','b-free','bad-free','c-free','d-limit-free','meta/free'];
     const data = ids.map(id => ({ id, name: id, pricing: { prompt: '0', completion: '0' }, context_length: 128000 }));
     data.push(
@@ -57,7 +57,7 @@ async function freePort() {
 test('combo routes fall back before output, never after output, and round-robins with stickiness', { timeout: 20_000 }, async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'open-token-combo-'))
   const attemptsFile = path.join(tmp, 'attempts.jsonl')
-  // small-free 实测更快、big-free 参数更强：延迟键必须让位于参数比较。
+  // small-free 实测更快、big-free 参数更强：排序先看延迟，参数只作同延迟时的次序。
   const shortlistFile = path.join(tmp, 'shortlist.json')
   fs.writeFileSync(shortlistFile, JSON.stringify({
     version: 1,
@@ -73,7 +73,7 @@ test('combo routes fall back before output, never after output, and round-robins
     { name: 'after-output', models: ['b-free', 'c-free'] },
     { name: 'nonstream', models: ['d-limit-free', 'b-free'] },
     { name: 'rr', models: ['b-free', 'meta/free'], strategy: 'round-robin', stickyLimit: 1 },
-    { name: 'param-first', models: ['small-free', 'big-free'] },
+    { name: 'latency-first', models: ['small-free', 'big-free'] },
     { name: 'smart', models: ['a-free', 'b-free'], strategy: 'smart' },
   ]
   const child = spawn(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(mockUpstream), 'src/gateway.js'], {
@@ -164,12 +164,12 @@ test('combo routes fall back before output, never after output, and round-robins
   calls = chats()
   assert.deepEqual(calls.slice(-2).map(c => c.model), ['b-free', 'b-free'])
 
-  // 参数优先于延迟：big-free 上下文/输出更强，即使 shortlist 记录它更慢也应先试。
-  res = await chat('combo:param-first', false)
+  // 延迟优先于参数：small-free 实测更快，即使 big-free 上下文/输出更强也应先试。
+  res = await chat('combo:latency-first', false)
   assert.equal(res.status, 200)
   await res.text()
-  assert.equal(chats().filter(c => c.model === 'big-free').length, 1)
-  assert.equal(chats().filter(c => c.model === 'small-free').length, 0)
+  assert.equal(chats().filter(c => c.model === 'small-free').length, 1)
+  assert.equal(chats().filter(c => c.model === 'big-free').length, 0)
 
   // smart 策略同样会剔除 unavailable 并挑出已验证的成员；b-free 已 available，a-free 仍 unknown，
   // 因此该链首选 b-free，不再打 a-free。
