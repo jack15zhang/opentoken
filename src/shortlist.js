@@ -1,5 +1,5 @@
 /**
- * 自动短名单：从已测试可用的模型中生成 `combo:auto` 的成员顺序。
+ * 自动短名单：从已测试可用的模型中生成 `open-token:auto` 的成员顺序。
  *
  * 短名单文件（默认 ~/.config/open-token/shortlist.json）只保存模型 id，
  * 不保存凭据或对话。网关把短名单展开成普通 combo，复用已有的正文前降级、
@@ -13,7 +13,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { buildComboCatalog, normalizeCombos } from './combos.js'
 
-export const AUTO_COMBO_ID = 'combo:auto'
+export const AUTO_COMBO_ID = 'open-token:auto'
 export const DEFAULT_SHORTLIST = [
   'kilo/nvidia/nemotron-3-ultra-550b-a55b:free',
   'openrouter/meta/muse-ember-1.1:free',

@@ -59,7 +59,7 @@ test('quality score prefers curated order and larger capabilities', () => {
 test('auto combo expands only existing shortlist members', () => {
   const catalog = [entry('a'), entry('b'), entry('c')]
   const combo = buildAutoCombo({ models: ['b', 'missing', 'a'] }, catalog)
-  assert.equal(combo.id, 'combo:auto')
+  assert.equal(combo.id, 'open-token:auto')
   assert.deepEqual(combo.combo, ['b', 'a'])
   assert.equal(combo.strategy, 'fallback')
 })

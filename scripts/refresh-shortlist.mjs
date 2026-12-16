@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 测试当前目录中的全部候选，生成 `combo:auto` 使用的短名单。
+ * 测试当前目录中的全部候选，生成 `open-token:auto` 使用的短名单。
  *
  * 用法：npm run shortlist
  * 只使用本地回环网关；短请求、短输出、每车道顺序执行，遇到 OpenCode

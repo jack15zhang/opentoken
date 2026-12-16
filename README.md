@@ -50,7 +50,7 @@ src/
   availability.js   模型状态、SSE 判定
   breakers.js       免费车道断路器
   combos.js         combo:<name> 组合路由
-  shortlist.js      combo:auto 自动短名单
+  shortlist.js      open-token:auto 自动短名单
   compress.js       工具输出压缩
   protocols.js      Chat <-> Responses / Anthropic 转换
   gateway.js        本地网关端点（HTTP，零依赖）

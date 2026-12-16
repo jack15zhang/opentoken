@@ -45,7 +45,8 @@ export function normalizeCombos(raw) {
   const out = []
   for (const row of rows) {
     if (row === null || typeof row !== 'object') continue
-    const explicit = typeof row.id === 'string' && row.id.startsWith(COMBO_PREFIX)
+    const explicit = typeof row.id === 'string'
+      && (row.id.startsWith(COMBO_PREFIX) || row.id.startsWith('open-token:'))
     let id = explicit ? row.id.trim() : comboId(row.name ?? row.id)
     if (id === '' || (explicit && seen.has(id))) continue
     if (!explicit && seen.has(id)) {

@@ -905,7 +905,8 @@ const server = http.createServer(async (req, res) => {
 
       const { items: catalogItems } = await catalogWithCombos()
       const entry = catalogItems.find(m => m.id === model)
-        ?? (model.startsWith('opencode/') || model.startsWith('kilo/') || model.startsWith('combo:')
+        ?? (model === 'combo:auto' ? catalogItems.find(m => m.id === 'open-token:auto') : null)
+        ?? (model.startsWith('opencode/') || model.startsWith('kilo/') || model.startsWith('combo:') || model.startsWith('open-token:')
           ? null : syntheticOpenRouter(model))
       if (!entry) {
         return json(res, 404, { error: { message: `未知模型 ${model}`, type: 'invalid_request_error' } })

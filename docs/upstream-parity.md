@@ -36,7 +36,7 @@
 - **出站协议**：OpenCode 模型按 listing 的 `recommended_api` 走 `responses` 或 `messages` 端点；请求由 Chat 转换过去，响应再转回 Chat，流式客户端收到合成 Chat SSE。`systemone` 仍按 Chat 处理，尚未实现专用协议。
 - **视图与测速**：`/v1/models` 新增 `region=1` 与 `sort=name|lane|availability`；`npm run probe` 输出 `firstEventMs`、`elapsedMs`、`outputTokens`、`tokensPerSec`。
 - **工具压缩**：请求发出前压缩 `role:"tool"` 的长输出，折叠重复行、截断超长行；报错结果原样保留，`OPEN_TOKEN_COMPRESS_TOOL_OUTPUT=0` 可关闭。
-- **自动短名单**：`combo:auto` 读取 `~/.config/open-token/shortlist.json`，按人工质量顺序和实测成功结果排列；某个模型 429/不可用时在正文前切到下一环。`npm run shortlist` 会测试免费目录并刷新短名单，默认保留 12 个候选。
+- **自动短名单**：`open-token:auto` 读取 `~/.config/open-token/shortlist.json`，按人工质量顺序和实测成功结果排列；某个模型 429/不可用时在正文前切到下一环。`npm run shortlist` 会测试免费目录并刷新短名单，默认保留 12 个候选。旧 `combo:auto` 仍可解析，但列表只展示新名字。
 
 ### 真实联通（隔离端口 + 部署后运行实例）
 
@@ -46,7 +46,7 @@
 - OpenRouter 车道沿用此前已上线验证（Muse Ember 通过）；本次新增渠道不改变线上 8799 实例。
 - 部署后：`opentoken-gw` 重启为新版，8799 返回 40 个候选且带 `availability`；OpenClaw 插件 generation 4 已加载，`models list` 列出全部 40 个模型；通过 OpenClaw 调用 `open-token/kilo/kilo-auto/free` 返回 `OK`（上游路由 `reflection/beam-contributor`）；已部署 `/v1/responses` 200、`/v1/messages/count_tokens` 200。
 - 续部署 `6799a27` 后：当前目录 39 个免费候选（OpenRouter 16 / OpenCode 11 / Kilo 12，Kilo 上游少一个）；`/v1/models?sort=name` 与 `region=1` 正常；OpenClaw 通过 `open-token/kilo/upstage/solar-mini-4-5-free` 返回 `OK`；`npm run probe` 输出首包/总耗时与 tokens/sec；`kilo/kilo-auto/free` 当次自动路由超时，已改用其他 Kilo 免费模型复测。
-- `combo:auto` 实测：当前 Kilo 全部返回 429 `PROMOTION_MODEL_LIMIT_REACHED`，短名单刷新为 8 个 OpenRouter 模型；网关 `combo:auto` 返回 200，OpenClaw 调用 `open-token/combo:auto` 返回 `OK`（上游路由 `meta/muse-ember-1.1:free`）。
+- `open-token:auto` 实测：当前 Kilo 全部返回 429 `PROMOTION_MODEL_LIMIT_REACHED`，短名单刷新为 8 个 OpenRouter 模型；网关 `open-token:auto` 返回 200，OpenClaw 调用 `open-token/open-token:auto` 返回 `OK`（上游路由 `meta/muse-ember-1.1:free`）。
 
 ### 仍未对齐
 
@@ -70,7 +70,7 @@
 - [x] `combo:<name>` fallback / round-robin、正文前降级、已输出不重放、SSE 思考/错误边界与测试。
 - [x] `/v1/responses`、`/v1/messages`、`/v1/messages/count_tokens`，JSON/SSE、工具调用、thinking、基础多模态与错误信封。
 - [x] OpenCode `responses`/`messages` 出站协议、`/v1/models` 地区与排序视图、`probe` 延迟/吞吐指标、工具输出压缩；离线 29/29 通过。
-- [x] `combo:auto` 自动短名单、`npm run shortlist` 候选测试与刷新；离线 32/32 通过。
+- [x] `open-token:auto` 自动短名单、`npm run shortlist` 候选测试与刷新；离线 40/40 通过。
 - [x] 隔离端口真实目录（40 候选）、Kilo Chat/Anthropic/Responses 联通；OpenCode 429 断路与本地拒绝验证。
 - [x] 提交 `0c61c09` 已推送到 GitHub `main`；8799 网关已重启为新版；OpenClaw 插件 generation 4 已安装并加载。
 - [x] 提交 `6799a27` 已推送；8799 已重启；当前 39 个候选、地区/排序视图、probe 指标与工具压缩已生效。
