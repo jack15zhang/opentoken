@@ -40,6 +40,23 @@ OpenAI 兼容客户端把 base_url 指向 `http://127.0.0.1:8799/v1`；Anthropic
 `http://127.0.0.1:8799`（`/v1/messages`）。完整功能差距见
 [docs/upstream-parity.md](docs/upstream-parity.md)。
 
+### 作为用户服务常驻
+
+```bash
+scripts/install-gateway-unit.sh     # 写入 ~/.config/systemd/user/opentoken-gw.service 并启动
+systemctl --user status opentoken-gw
+journalctl --user -u opentoken-gw -f
+```
+
+`scripts/start-gateway.sh` 在 `OPENROUTER_API_KEY` 未设置时，从 OpenClaw 的 agent
+认证库（默认 `~/.openclaw/agents/coordinator/agent/openclaw-agent.sqlite`，可用
+`OPEN_TOKEN_AUTH_DB` / `OPEN_TOKEN_AUTH_PROFILE` 覆盖）临时复制一份并读取 OpenRouter key，
+用完立即 shred；key 不进入 unit 文件、不落盘到仓库。需要重启后仍自动运行，执行一次
+`loginctl enable-linger $USER`。
+
+`/v1/models` 会为短名单里测得延迟的模型附带 `latency_ms`，客户端可据此自行排序；
+网关自己的降级顺序仍是"模型参数优先，延迟作同延迟次序"。
+
 ## 结构
 
 ```
