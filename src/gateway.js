@@ -24,7 +24,9 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { fileURLToPath } from 'node:url'
 import { Readable, Transform, pipeline } from 'node:stream'
 import { createSeam } from './adapter/seam.js'
 import { fetchCatalog, cacheAgeMs, LANE_DEFINITIONS, enabledLanes } from './catalog.js'
@@ -368,6 +370,31 @@ function noteOutcome(entry, model, state, startedAt, retryAfter, payload) {
   }
 }
 
+let lastMemberRefreshAt = 0
+/**
+ * 组合全部失败时的按需短名单刷新。
+ * 只在持久状态开启且 10 分钟防抖窗口外触发，避免一次故障风暴反复打上游。
+ */
+function scheduleMemberRefresh(reason) {
+  if (!stateFile || process.env.OPEN_TOKEN_REFRESH_ON_FAILURE === '0') return
+  const now = Date.now()
+  if (now - lastMemberRefreshAt < 10 * 60_000) return
+  lastMemberRefreshAt = now
+  const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
+  try {
+    const child = spawn(process.execPath, ['scripts/refresh-members.mjs'], {
+      cwd: root,
+      env: process.env,
+      detached: true,
+      stdio: 'ignore',
+    })
+    child.unref()
+    seam.log(`shortlist refresh scheduled after ${reason}`)
+  } catch (err) {
+    seam.log(`shortlist refresh spawn failed: ${err?.message || err}`)
+  }
+}
+
 function laneGate(entry, manual) {
   if (manual) return null
   // 只有按出口共享额度的车道才需要车道级断路器；OpenRouter 的 429 只让单个模型冷却。
@@ -441,6 +468,7 @@ function sendAttemptError(res, last) {
 async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
   const chain = orderChainByLiveness(comboChain(entry, catalog, { peek: true }), { manual, latency: shortlistLatency() })
   if (chain.length === 0) {
+    scheduleMemberRefresh(`empty ${entry.id}`)
     return json(res, 503, {
       error: { message: `组合 ${entry.id} 当前没有可用成员`, type: 'configuration_error', code: 'combo_empty' },
     })
@@ -649,6 +677,7 @@ async function runCombo(entry, payload, req, res, { manual, signal, catalog }) {
   }
 
   availability.record(entry.id, 'unknown', startedCombo)
+  scheduleMemberRefresh(`exhausted ${entry.id}`)
   return sendAttemptError(res, last)
 }
 

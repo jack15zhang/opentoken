@@ -25,6 +25,7 @@ if (!['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname) || origin.pro
   throw new Error('Use a loopback HTTP gateway URL')
 }
 const TIMEOUT_MS = Number(process.env.OPEN_TOKEN_TEST_TIMEOUT_MS || 45_000)
+const MAX_MEMBERS = Number(process.env.OPEN_TOKEN_MEMBERS_LIMIT || 8)
 const CHAT_PATH = `${origin.pathname.replace(/\/+$/, '')}/chat/completions`
 // 这些状态说明模型确实拿不到了，重测也没有意义，直接移出名单。
 const DROP_STATES = new Set(['unavailable', 'quota-exhausted', 'region-blocked'])
@@ -85,21 +86,33 @@ for (const member of members) {
   let code = null
   try { code = JSON.parse(res.text)?.error?.type || JSON.parse(res.text)?.error?.code || null } catch {}
   if (!ok && code === 'FreeUsageLimitError') laneBlocked.add(lane)
-  results.push({ id: member.id, ok, status: res.status, code, ms: ok ? res.ms : member.ms })
+  const fails = ok ? 0 : (Number(member.fails) || 0) + 1
+  results.push({ id: member.id, ok, status: res.status, code, ms: ok ? res.ms : member.ms, fails })
 }
 
 // 保留可用的与未被判死的；被明确拒绝的移出，等待下次全量扫描决定是否回归。
 const kept = results
-  .filter(r => r.ok !== false || (!DROP_STATES.has(r.code) && r.code !== 'FreeTierError'))
-  .map(r => (r.ok === true ? { id: r.id, ms: r.ms } : (Number.isFinite(r.ms) ? { id: r.id, ms: r.ms } : { id: r.id })))
+  .filter(r => r.ok === true || (r.ok === null) || (!DROP_STATES.has(r.code) && r.code !== 'FreeTierError' && r.fails < 3))
+  .map(r => {
+    const entry = Number.isFinite(r.ms) ? { id: r.id, ms: r.ms } : { id: r.id }
+    if (r.fails > 0) entry.fails = r.fails
+    return entry
+  })
 
 // 可用成员按本次实测延迟排前面，失败/跳过成员保持相对次序排在后面。
 kept.sort((left, right) => {
-  const leftOk = results.find(r => r.id === left.id)?.ok === true ? 0 : 1
-  const rightOk = results.find(r => r.id === right.id)?.ok === true ? 0 : 1
+  const leftResult = results.find(r => r.id === left.id)
+  const rightResult = results.find(r => r.id === right.id)
+  const leftOk = leftResult?.ok === true ? 0 : 1
+  const rightOk = rightResult?.ok === true ? 0 : 1
   if (leftOk !== rightOk) return leftOk - rightOk
+  if (leftOk === 1) {
+    const byFails = (leftResult?.fails ?? 0) - (rightResult?.fails ?? 0)
+    if (byFails !== 0) return byFails
+  }
   return (Number.isFinite(left.ms) ? left.ms : Number.MAX_SAFE_INTEGER) - (Number.isFinite(right.ms) ? right.ms : Number.MAX_SAFE_INTEGER)
 })
+kept.splice(MAX_MEMBERS)
 
 const file = saveShortlist(kept, { testedAt: Date.now() })
 const outDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'test-results')
@@ -112,6 +125,7 @@ console.log(JSON.stringify({
   ok: results.filter(r => r.ok === true).length,
   dropped: results.length - kept.length,
   members: kept.length,
+  target: MAX_MEMBERS,
   file,
   report,
 }, null, 2))

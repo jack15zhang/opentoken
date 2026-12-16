@@ -44,6 +44,8 @@ test('shortlist saves/loads atomically and falls back when missing', (t) => {
   assert.deepEqual(loadShortlist().models, [{ id: 'b' }, { id: 'a' }])
   saveShortlist([{ id: 'b', ms: 210 }, { id: 'a' }], { testedAt: 456 })
   assert.deepEqual(loadShortlist().models, [{ id: 'b', ms: 210 }, { id: 'a' }])
+  saveShortlist([{ id: 'c', ms: 42, fails: 2 }], { testedAt: 789 })
+  assert.deepEqual(loadShortlist().models, [{ id: 'c', ms: 42, fails: 2 }])
   assert.equal(fs.statSync(file).mode & 0o777, 0o600)
 })
 

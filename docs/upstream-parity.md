@@ -36,7 +36,7 @@
 - **出站协议**：OpenCode 模型按 listing 的 `recommended_api` 走 `responses` 或 `messages` 端点；请求由 Chat 转换过去，响应再转回 Chat，流式客户端收到合成 Chat SSE。`systemone` 仍按 Chat 处理，尚未实现专用协议。
 - **视图与测速**：`/v1/models` 新增 `region=1` 与 `sort=name|lane|availability`；`npm run probe` 输出 `firstEventMs`、`elapsedMs`、`outputTokens`、`tokensPerSec`。
 - **工具压缩**：请求发出前压缩 `role:"tool"` 的长输出，折叠重复行、截断超长行；报错结果原样保留，`OPEN_TOKEN_COMPRESS_TOOL_OUTPUT=0` 可关闭。
-- **自动短名单**：`open-token:auto` 读取 `~/.config/open-token/shortlist.json`，按人工质量顺序和实测成功结果排列；某个模型 429/不可用时在正文前切到下一环。`npm run shortlist` 会测试免费目录并刷新短名单，默认保留 12 个候选。旧 `combo:auto` 仍可解析，但列表只展示新名字。
+- **自动短名单**：`open-token:auto` 读取 `~/.config/open-token/shortlist.json`，默认保留 **8** 个候选，并尽量保证每个可用车道至少 2 个；按可用状态、模型参数和实测延迟排序。某个模型 429/不可用时在正文前切到下一环。`npm run shortlist` 做全量重排，`refresh-members` 每 6 小时增量复测；连续失败 3 次淘汰，组合全部失败时触发一次 10 分钟防抖的增量刷新。旧 `combo:auto` 仍可解析，但列表只展示新名字。
 
 ### 真实联通（隔离端口 + 部署后运行实例）
 

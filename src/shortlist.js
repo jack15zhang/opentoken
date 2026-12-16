@@ -59,7 +59,9 @@ export function loadShortlist() {
         const row = typeof value === 'string' ? { id: value } : value
         const id = String(row?.id ?? '').trim()
         if (!id) return null
-        return Number.isFinite(Number(row?.ms)) && Number(row.ms) >= 0 ? { id, ms: Math.round(Number(row.ms)) } : { id }
+        const entry = Number.isFinite(Number(row?.ms)) && Number(row.ms) >= 0 ? { id, ms: Math.round(Number(row.ms)) } : { id }
+        if (Number.isFinite(Number(row?.fails)) && Number(row.fails) > 0) entry.fails = Math.trunc(Number(row.fails))
+        return entry
       })
       .filter(Boolean)
     return { models: models.length ? models : DEFAULT_SHORTLIST, source: file }
@@ -79,7 +81,9 @@ export function saveShortlist(models, { testedAt = Date.now() } = {}) {
     const id = String(row?.id ?? '').trim()
     if (!id || seen.has(id)) continue
     seen.add(id)
-    unique.push(Number.isFinite(Number(row?.ms)) && Number(row.ms) >= 0 ? { id, ms: Math.round(Number(row.ms)) } : { id })
+    const entry = Number.isFinite(Number(row?.ms)) && Number(row.ms) >= 0 ? { id, ms: Math.round(Number(row.ms)) } : { id }
+    if (Number.isFinite(Number(row?.fails)) && Number(row.fails) > 0) entry.fails = Math.trunc(Number(row.fails))
+    unique.push(entry)
   }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
   const tmp = `${file}.${process.pid}.tmp`

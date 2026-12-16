@@ -18,7 +18,7 @@ const url = new URL(BASE)
 if (!['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || url.protocol !== 'http:') {
   throw new Error('Use a loopback HTTP gateway URL')
 }
-const LIMIT = Number(process.env.OPEN_TOKEN_SHORTLIST_LIMIT || 12)
+const LIMIT = Number(process.env.OPEN_TOKEN_SHORTLIST_LIMIT || 8)
 const TIMEOUT_MS = Number(process.env.OPEN_TOKEN_TEST_TIMEOUT_MS || 45_000)
 const ORIGIN = new URL(BASE)
 const CHAT_PATH = `${ORIGIN.pathname.replace(/\/+$/, '')}/chat/completions`
@@ -128,7 +128,27 @@ const successes = results.filter(r => r.ok).map(r => byId.get(r.id)).filter(Bool
 successes.sort((a, b) => qualityScore(a) - qualityScore(b))
 // 每个条目带实测总耗时，供网关在可用性相同时优先选更快的成员。
 const msById = new Map(results.filter(r => r.ok).map(r => [r.id, r.ms]))
-const shortlist = successes.slice(0, LIMIT).map(m => ({ id: m.id, ms: msById.get(m.id) }))
+const successByLane = new Map()
+for (const entry of successes) {
+  if (!successByLane.has(entry.lane)) successByLane.set(entry.lane, [])
+  successByLane.get(entry.lane).push(entry)
+}
+const picked = []
+const seen = new Set()
+const add = (entry) => {
+  if (!entry || seen.has(entry.id)) return
+  seen.add(entry.id)
+  picked.push(entry)
+}
+// 先保证每个可用车道至少两个候选，再用全局质量分补满。
+for (let round = 0; round < 2; round++) {
+  for (const lane of [...successByLane.keys()].sort()) add(successByLane.get(lane)[round])
+}
+for (const entry of successes) {
+  if (picked.length >= LIMIT) break
+  add(entry)
+}
+const shortlist = picked.slice(0, LIMIT).map(m => ({ id: m.id, ms: msById.get(m.id) }))
 const file = saveShortlist(shortlist, { testedAt: Date.now() })
 
 
